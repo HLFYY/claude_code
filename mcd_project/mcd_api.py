@@ -100,6 +100,25 @@ BIZ_MAP = {
     '/bff/portal/home/index': ('100', '1003'),
     '/bff/common/normal/ab/experiments': ('', ''),
     '/bff/mc/remind/login/submit': ('', ''),
+    # ---- 2026-11-29 启动痕迹补齐（真机 11-28 后台包，15 类接口）----
+    # 有场景头：newcomer/tabBar/center=100/1025, splash=100/1021,
+    #           upgrade=100/1017, share=100/1012, msg/box=100/1018,
+    #           richpop=100/1006；无场景头：UserWidget/grills/index-user/
+    #           exclusive/portal-v3/journey-calendar。
+    '/bff/myrewards/home/newcomer/guide': ('100', '1025'),
+    '/bff/portal/home/tabBar': ('100', '1025'),
+    '/bff/portal/account/center/base': ('100', '1025'),
+    '/bff/portal/home/splash': ('100', '1021'),
+    '/bff/portal/version/upgrade': ('100', '1017'),
+    '/bff/common/normal/share': ('100', '1012'),
+    '/mc/api/msg/box/unread': ('100', '1018'),
+    '/bff/portal/richpop/v2': ('100', '1006'),
+    '/bff/common/widget/UserWidget': ('', ''),
+    '/bff/spc/bias/grills/collection': ('', ''),
+    '/bff/portal/home/index/user': ('', ''),
+    '/bff/portal/home/app/exclusive': ('', ''),
+    '/bff/member/user/portal/v3': ('', ''),
+    '/bff/journey/calendar/campaign': ('', ''),
 }
 _BIZ_DEFAULT = ('102', '1006')
 
@@ -1872,6 +1891,128 @@ def get_hot_activity(token, sid, proxies=None):
     headers = build_headers(token, sid=sid, body='', method='GET',
                             path='/bff/portal/home/hotActivity')
     url = f'{API_BASE}/bff/portal/home/hotActivity'
+    return make_request('GET', url, headers, proxies=proxies)
+
+
+# ---- 2026-11-29 启动痕迹补齐：真机启动段另外 14 类接口 ----
+# 来源：11-28 后台对照包 mitm 原文（path/query/biz 头/body 全部实测提取），
+# 参数与场景头见 BIZ_MAP。全部只读或纯上报，失败不阻断；签名 v4 与其它接口一致。
+def get_newcomer_guide(token, sid, city_code, proxies=None):
+    """GET /bff/myrewards/home/newcomer/guide —— 新人引导（真机带 cityCode，100/1025）"""
+    params = {'cityCode': str(city_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/myrewards/home/newcomer/guide', query_params=params)
+    url = f'{API_BASE}/bff/myrewards/home/newcomer/guide'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_home_tabbar(token, sid, proxies=None):
+    """GET /bff/portal/home/tabBar —— 首页 tab 配置（无参数，100/1025）"""
+    headers = build_headers(token, sid=sid, body='', method='GET', path='/bff/portal/home/tabBar')
+    url = f'{API_BASE}/bff/portal/home/tabBar'
+    return make_request('GET', url, headers, proxies=proxies)
+
+
+def get_home_splash(token, sid, width=1080, height=1794, proxies=None):
+    """GET /bff/portal/home/splash —— 启动闪屏（真机带 width/height，100/1021）"""
+    params = {'width': str(width), 'height': str(height)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/portal/home/splash', query_params=params)
+    url = f'{API_BASE}/bff/portal/home/splash'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_account_center_base(token, sid, proxies=None):
+    """GET /bff/portal/account/center/base —— 账户中心基础信息（无参数，100/1025）"""
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/portal/account/center/base')
+    url = f'{API_BASE}/bff/portal/account/center/base'
+    return make_request('GET', url, headers, proxies=proxies)
+
+
+def get_user_widget(token, sid, step_num='', proxies=None):
+    """GET /bff/common/widget/UserWidget —— 首页用户组件（真机带空 stepNum，无场景头）"""
+    params = {'stepNum': step_num}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/common/widget/UserWidget', query_params=params)
+    url = f'{API_BASE}/bff/common/widget/UserWidget'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_version_upgrade(token, sid, proxies=None):
+    """GET /bff/portal/version/upgrade —— 版本升级检查（无参数，100/1017）"""
+    headers = build_headers(token, sid=sid, body='', method='GET', path='/bff/portal/version/upgrade')
+    url = f'{API_BASE}/bff/portal/version/upgrade'
+    return make_request('GET', url, headers, proxies=proxies)
+
+
+def get_bias_grills_collection(token, sid, proxies=None):
+    """GET /bff/spc/bias/grills/collection —— 烤炉推荐集合（无参数，无场景头）"""
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/spc/bias/grills/collection')
+    url = f'{API_BASE}/bff/spc/bias/grills/collection'
+    return make_request('GET', url, headers, proxies=proxies)
+
+
+def get_home_index_user(token, sid, store_code, proxies=None):
+    """GET /bff/portal/home/index/user —— 首页用户态（真机带 storeCode，无场景头）"""
+    params = {'storeCode': str(store_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/portal/home/index/user', query_params=params)
+    url = f'{API_BASE}/bff/portal/home/index/user'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def post_richpop_v2(token, sid, city_code='', store_code='', tid='', proxies=None):
+    """POST /bff/portal/richpop/v2 —— 弹窗配置（100/1006）
+    真机 body: {"cityCode":"310100","pageIndex":1,"storeCode":"1450745","storeWhitelist":0,"tid":"00003TuN"}
+    """
+    body = json.dumps({'cityCode': str(city_code), 'pageIndex': 1,
+                       'storeCode': str(store_code), 'storeWhitelist': 0,
+                       'tid': str(tid)}, separators=(',', ':'))
+    headers = build_headers(token, sid=sid, body=body, method='POST', path='/bff/portal/richpop/v2')
+    url = f'{API_BASE}/bff/portal/richpop/v2'
+    return make_request('POST', url, headers, data=body, proxies=proxies)
+
+
+def post_app_exclusive(token, sid, city_code='', store_code='', proxies=None):
+    """POST /bff/portal/home/app/exclusive —— APP 专属活动（无场景头）
+    真机 body: {"cityCode":"310100","simulationTest":0,"storeCode":"1450745"}
+    """
+    body = json.dumps({'cityCode': str(city_code), 'simulationTest': 0,
+                       'storeCode': str(store_code)}, separators=(',', ':'))
+    headers = build_headers(token, sid=sid, body=body, method='POST',
+                            path='/bff/portal/home/app/exclusive')
+    url = f'{API_BASE}/bff/portal/home/app/exclusive'
+    return make_request('POST', url, headers, data=body, proxies=proxies)
+
+
+def get_normal_share(token, sid, proxies=None):
+    """GET /bff/common/normal/share —— 分享配置（无参数，100/1012）"""
+    headers = build_headers(token, sid=sid, body='', method='GET', path='/bff/common/normal/share')
+    url = f'{API_BASE}/bff/common/normal/share'
+    return make_request('GET', url, headers, proxies=proxies)
+
+
+def get_member_portal_v3(token, sid, proxies=None):
+    """GET /bff/member/user/portal/v3 —— 会员中心 v3（真机启动段末批，无参数无场景头）"""
+    headers = build_headers(token, sid=sid, body='', method='GET', path='/bff/member/user/portal/v3')
+    url = f'{API_BASE}/bff/member/user/portal/v3'
+    return make_request('GET', url, headers, proxies=proxies)
+
+
+def get_msg_box_unread(token, sid, proxies=None):
+    """GET /mc/api/msg/box/unread —— 消息未读数（100/1018）"""
+    headers = build_headers(token, sid=sid, body='', method='GET', path='/mc/api/msg/box/unread')
+    url = f'{API_BASE}/mc/api/msg/box/unread'
+    return make_request('GET', url, headers, proxies=proxies)
+
+
+def get_journey_calendar(token, sid, proxies=None):
+    """GET /bff/journey/calendar/campaign —— 旅程日历活动（无参数无场景头）"""
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/journey/calendar/campaign')
+    url = f'{API_BASE}/bff/journey/calendar/campaign'
     return make_request('GET', url, headers, proxies=proxies)
 
 
