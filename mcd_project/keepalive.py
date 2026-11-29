@@ -286,158 +286,34 @@ def lookup_store(city_name, redis_client=None):
 
 def fake_launch(token, sid, d='', city='', province='', store_code='', city_code='',
                 lat=None, lng=None, proxies=None):
-    """模拟真机打开 APP：预热 1 个 + 其余并发，整段 ≤ 2~3 秒。
+    """模拟真机打开 APP：委托 mimic_actions 按真机 6 批节奏发出（2026-11-29 统一封装）。
 
-    返回 {'ok': int, 'total': int, 'detail': '动作 状态 耗时;...', 'elapsed': float}
-    任一动作失败只记录，不抛异常 —— 保活不该因为某个动作失败就整体判死。
+    真机 11-28 后台包启动段是 15 秒 6 批、批内并发、批间停顿、全程一个出口 IP；
+    原实现是「预热 1 个 + 两批并发」几秒内轰完，像机器不像真人。现在统一走
+    mimic_actions.run_mimic(profile='live')，动作表只在那一处维护。
+
+    返回结构保持兼容：{'ok', 'total', 'detail', 'elapsed'} + 新增 boot/store 分组计数。
+    任一动作失败只记录、不抛异常；401 判死信号仍从 detail 读取（调用方依赖）。
     """
-    t_all = time.time()
-    detail = []
+    import mimic_actions
 
-    def _call(name, fn, **kw):
+    ctx = {
+        'city_code': city_code or '', 'store_code': store_code or '',
+        'lat': lat, 'lng': lng, 'um_token': UMENG_DEVICE_TOKEN,
+    }
+
+    def _executor(label, fn_name, kwargs):
         t0 = time.time()
         try:
-            ok, _d, msg = fn(token, sid, proxies=proxies, **kw)
-            return name, bool(ok), (time.time() - t0) * 1000, str(msg)[:50]
+            func = getattr(mcd_api, fn_name)
+            ok, _data, msg = func(token, sid, proxies=proxies, **kwargs)
+            return bool(ok), (str(msg)[:50] if not ok else '')
         except Exception as e:
-            return name, False, (time.time() - t0) * 1000, type(e).__name__ + ':' + str(e)[:40]
+            return False, type(e).__name__ + ':' + str(e)[:40]
 
-    # ① 预热：串行发一个 get_normal_config，把代理绑定下来
-    #    （不预热的话并发请求会互相排队抢代理锁，比串行还慢）
-    t_pre = time.time()
-    name, ok, ms, msg = _call('拉配置', mcd_api.get_normal_config)
-    detail.append((name, ok, ms, msg))
-    ok_n = 1 if ok else 0
-    if ok:
-        t_par = time.time()
-        specs = []
-        # 主页：真机调两次，我们发一次即可（保活只要留下「访问过主页」的痕迹）
-        if city_code and store_code:
-            specs.append(('主页', mcd_api.get_home_index,
-                          {'city_code': city_code, 'store_code': store_code}))
-        if city_code:
-            specs.append(('会员', mcd_api.get_member_portal, {'city_code': city_code}))
-        specs.append(('通知', mcd_api.post_remind_login_submit, {}))
-        if city_code and lat is not None and lng is not None:
-            specs.append(('设备', mcd_api.post_device_collect,
-                          {'city_code': city_code, 'latitude': lat, 'longitude': lng,
-                           'um_token': UMENG_DEVICE_TOKEN}))
-        if lat is not None and lng is not None:
-            specs.append(('附近门店', mcd_api.get_nearby_stores,
-                          {'latitude': lat, 'longitude': lng, 'show_type': '4'}))
-        # ---- 2026-11-26：与下单 warmup 对齐，补进店批 + 画像批 ----
-        if store_code:
-            specs.append(('门店', mcd_api.get_store_info, {'store_code': store_code}))
-            specs.append(('菜单', mcd_api.get_store_menu, {'store_code': store_code}))
-            specs.append(('购物车', mcd_api.get_cart, {'store_code': store_code}))
-            specs.append(('券卡', mcd_api.get_coupons_card,
-                          {'store_code': store_code, 'city_code': city_code or ''}))
-            specs.append(('店内活动', mcd_api.post_campaign_materials,
-                          {'store_code': store_code}))
-        specs.append(('模块上报1', mcd_api.post_version_mdl, {}))
-        specs.append(('模块上报2', mcd_api.post_version_mdl, {}))
-        specs.append(('实验分组', mcd_api.get_ab_experiments, {}))
-        specs.append(('订单摘要', mcd_api.get_home_orderinfo, {}))
-        specs.append(('热门活动', mcd_api.get_hot_activity, {}))
-        # 会话刷新不在这里做——主流程已按 rt 有无选 login_session_refresh/login_refresh
+    return mimic_actions.run_mimic(_executor, ctx, profile='live')
 
-        with ThreadPoolExecutor(max_workers=max(len(specs), 1)) as ex:
-            futs = {ex.submit(_call, n, f, **kw): (n, f, kw) for n, f, kw in specs}
-            # ⚠️ as_completed 超时会抛 TimeoutError，且「已完成但还没迭代到」的 future 会被丢掉
-            #    → 必须自己兜住，并逐个 future.result() 收结果（2026-11-24 实测踩到）
-            try:
-                for fut in as_completed(futs, timeout=WARMUP_CONCURRENT_TIMEOUT + 1.5):
-                    n, f, kw = futs[fut]
-                    try:
-                        nm, ok2, ms2, msg2 = fut.result(timeout=WARMUP_CONCURRENT_TIMEOUT)
-                    except Exception:
-                        nm, ok2, ms2, msg2 = n, False, WARMUP_CONCURRENT_TIMEOUT * 1000, '超时未返回'
-                    detail.append((nm, ok2, ms2, msg2))
-                    if ok2:
-                        ok_n += 1
-            except FuturesTimeout:
-                pass
-            # 补收：as_completed 抛异常时，已完成的 future 可能一个都没被迭代到
-            for fut, (n, f, kw) in futs.items():
-                if fut.done() and not any(d[0] == n for d in detail):
-                    try:
-                        nm, ok2, ms2, msg2 = fut.result(timeout=0.01)
-                        detail.append((nm, ok2, ms2, msg2))
-                        if ok2:
-                            ok_n += 1
-                    except Exception:
-                        detail.append((n, False, WARMUP_CONCURRENT_TIMEOUT * 1000, '超时未返回'))
-            # 未完成的 future 记一笔，别让统计凭空少一片
-            for fut, (n, f, kw) in futs.items():
-                if not fut.done() and not any(d[0] == n for d in detail):
-                    detail.append((n, False, WARMUP_CONCURRENT_TIMEOUT * 1000, '超时未返回'))
-        _ = t_par
 
-        # ---- 2026-11-29 启动痕迹补齐第二批（真机 11-28 后台包启动段 25 类）----
-        # 前面已覆盖 11 类；这里补真机启动段另外 14 类 UI/分发接口 + config×2 + vicinity×2。
-        # 参数/场景头/body 全部取自 mitm 原文实测（见 mcd_api.py 注释）。
-        # 独立成批（不与第一批叠加 worker），失败只记日志、不阻断。
-        specs2 = [
-            ('配置2', mcd_api.get_normal_config, {}),
-            ('首页tab', mcd_api.get_home_tabbar, {}),
-            ('闪屏', mcd_api.get_home_splash, {}),
-            ('账户中心', mcd_api.get_account_center_base, {}),
-            ('用户组件', mcd_api.get_user_widget, {}),
-            ('版本升级', mcd_api.get_version_upgrade, {}),
-            ('烤炉推荐', mcd_api.get_bias_grills_collection, {}),
-            ('分享配置', mcd_api.get_normal_share, {}),
-            ('会员v3', mcd_api.get_member_portal_v3, {}),
-            ('消息未读', mcd_api.get_msg_box_unread, {}),
-            ('旅程日历', mcd_api.get_journey_calendar, {}),
-        ]
-        if city_code:
-            specs2.append(('新人引导', mcd_api.get_newcomer_guide, {'city_code': city_code}))
-        if lat is not None and lng is not None:
-            specs2.append(('附近门店2', mcd_api.get_nearby_stores,
-                           {'latitude': lat, 'longitude': lng, 'show_type': '4'}))
-        if store_code:
-            specs2.append(('首页用户态', mcd_api.get_home_index_user, {'store_code': store_code}))
-            specs2.append(('弹窗配置', mcd_api.post_richpop_v2,
-                           {'city_code': city_code or '', 'store_code': store_code}))
-            specs2.append(('专属活动', mcd_api.post_app_exclusive,
-                           {'city_code': city_code or '', 'store_code': store_code}))
-        with ThreadPoolExecutor(max_workers=max(len(specs2), 1)) as ex:
-            futs2 = {ex.submit(_call, n, f, **kw): (n, f, kw) for n, f, kw in specs2}
-            try:
-                for fut in as_completed(futs2, timeout=WARMUP_CONCURRENT_TIMEOUT + 1.5):
-                    n, f, kw = futs2[fut]
-                    try:
-                        nm, ok2, ms2, msg2 = fut.result(timeout=WARMUP_CONCURRENT_TIMEOUT)
-                    except Exception:
-                        nm, ok2, ms2, msg2 = n, False, WARMUP_CONCURRENT_TIMEOUT * 1000, '超时未返回'
-                    detail.append((nm, ok2, ms2, msg2))
-                    if ok2:
-                        ok_n += 1
-            except FuturesTimeout:
-                pass
-            for fut, (n, f, kw) in futs2.items():
-                if fut.done() and not any(d[0] == n for d in detail):
-                    try:
-                        nm, ok2, ms2, msg2 = fut.result(timeout=0.01)
-                        detail.append((nm, ok2, ms2, msg2))
-                        if ok2:
-                            ok_n += 1
-                    except Exception:
-                        detail.append((n, False, WARMUP_CONCURRENT_TIMEOUT * 1000, '超时未返回'))
-            for fut, (n, f, kw) in futs2.items():
-                if not fut.done() and not any(d[0] == n for d in detail):
-                    detail.append((n, False, WARMUP_CONCURRENT_TIMEOUT * 1000, '超时未返回'))
-
-    elapsed = time.time() - t_all
-    total = len(detail)
-    return {
-        'ok': ok_n,
-        'total': total,
-        'elapsed': round(elapsed, 2),
-        'detail': '；'.join('%s %s %.0fms%s' % (n, 'ok' if o else 'fail', ms,
-                                               (' ' + m) if (not o and m) else '')
-                            for n, o, ms, m in detail),
-    }
 
 
 # ---- pulse WebSocket 心跳会话（2026-11-26，与下单客户端 PULSE_* 常量同源）----

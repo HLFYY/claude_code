@@ -2126,3 +2126,42 @@ def post_price_calculate_product(token, sid, store_code, product_code, quantity=
                             path='/bff/promotion/price/calculate/product')
     url = f'{API_BASE}/bff/promotion/price/calculate/product'
     return make_request('POST', url, headers, data=body, proxies=proxies)
+
+
+def mimic_launch(token, sid, city_code='', store_code='', lat=None, lng=None,
+                 um_token='', profile='order', proxies=None):
+    """模仿真机打开 APP 的完整启动动作序列（2026-11-29 统一封装）。
+
+    走通用路由 /api/mcd/mimic_launch：服务端自动注入 token/sid 与【一个】代理，
+    全程共用（真机一次打开不会中途换出口 IP）。动作表与 6 批节奏在 mimic_actions
+    单一维护；本函数只把「进程内直调 mcd_api」适配成 executor 注入进去。
+
+    参数：
+      city_code/store_code/lat/lng/um_token —— 动作所需上下文，缺则对应动作自动跳过
+      profile —— 'order'(默认,≈6s) / 'live'(≈15s)
+    返回 (success, data, message)，data 为 mimic_actions 的统计 dict。
+    """
+    import mimic_actions
+
+    def _executor(label, fn_name, kwargs):
+        try:
+            func = globals().get(fn_name)
+            if not func:
+                return False, '无此方法:' + fn_name
+            ok, _data, msg = func(token, sid, proxies=proxies, **kwargs)
+            return bool(ok), (str(msg)[:60] if not ok else '')
+        except Exception as e:
+            return False, type(e).__name__ + ':' + str(e)[:50]
+
+    ctx = {
+        'city_code': city_code, 'store_code': store_code,
+        'lat': lat, 'lng': lng, 'um_token': um_token,
+    }
+    stat = mimic_actions.run_mimic(_executor, ctx, profile=profile)
+    ok_n = stat.get('ok', 0)
+    total = stat.get('total', 0)
+    # 全部动作都没成功（且不是因缺条件全跳过）才算失败 —— 与旧 warmup「失败不阻断」一致，
+    # 这里返回 False 仅让调用方记一笔，不会中断下单主流程。
+    success = total > 0 and ok_n > 0
+    return success, stat, 'mimic %s %d/%d ok, skipped=%d, %.1fs' % (
+        profile, ok_n, total, stat.get('skipped', 0), stat.get('elapsed', 0))
