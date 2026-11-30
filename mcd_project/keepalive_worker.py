@@ -22,7 +22,11 @@
 ★ 任务 JSON 是跨语言契约，与 Go 侧 internal/handler/admin_keepalive.go
   keepAliveQueueTask 一一对应，改字段必须两边同步：
     merchant_id / limit / min_interval_hours / do_launch / source / requested_at / eligible
+    / only_phone(2026-11-30 新增，单号保活) / account_nos(2026-11-30 新增)
   eligible：可用账号凭据 field 名单，非空时只保活名单内账号（平台已筛掉不可用号）
+  only_phone：只保活这一个号（单号保活），且绕过 eligible 过滤
+  account_nos：{凭据 field(手机号) → 平台 account_no}；平台 account_no 未必等于手机号
+    （导入时没手机号的号是 acc_ 临时号），拿手机号回写平台会 400 → 账号永远标不死
 
 启动（94，独立进程，不重启 mcd-server）：
   systemctl restart mcd-keepalive-worker.service
@@ -71,8 +75,11 @@ def run_task(task):
         return
 
     # ⚠️ 不能用 `or 20`：显式 0（手动全量、不去重）会被当成没传（2026-11-24 同款坑）
+    # ⚠️ 默认 20 → 6（2026-11-30 改）：20h 去重 + 每天固定点跑一次 = 实际间隔 48 小时，
+    #    而实测 sid 会在那之前就作废（11-30 11:30 定时保活 skipped=5 total=0，
+    #    5 个号全被 20h 挡掉，13:46 手动保活时已全部 401）。6h 保证不会整批漏掉。
     raw_min = task.get('min_interval_hours')
-    min_hours = 20.0 if raw_min is None else float(raw_min)
+    min_hours = 6.0 if raw_min is None else float(raw_min)
     try:
         limit = int(task.get('limit') or 0)
     except Exception:
@@ -84,17 +91,28 @@ def run_task(task):
     # 老任务无此字段 → None → run_keepalive 全扫（兼容）；新任务只跑名单里的号。
     eligible = task.get('eligible')
     eligible = list(eligible) if isinstance(eligible, list) and eligible else None
+    # only_phone（2026-11-30 新增）：单号保活。只保这一个号，且绕过 eligible 过滤
+    #   （已经标成不可用的死号反而最需要单独保一次确认）。
+    only_phone = str(task.get('only_phone') or '').strip()
+    # account_nos（2026-11-30 新增）：{凭据 field(手机号) → 平台 account_no}。
+    #   平台 account_no 未必等于手机号（导入时没手机号的号是 acc_ 临时号），
+    #   拿手机号回写平台会 400 → 账号永远标不死。老任务没这个字段 → 空映射，退回手机号。
+    account_nos = task.get('account_nos')
+    if not isinstance(account_nos, dict) or not account_nos:
+        account_nos = None
 
-    log('■ 开始 mid=%s source=%s limit=%s min_interval=%s eligible=%s 请求于=%s'
+    log('■ 开始 mid=%s source=%s limit=%s min_interval=%s eligible=%s only=%s 请求于=%s'
         % (mid, source, limit, min_hours,
-           len(eligible) if eligible else '全扫', task.get('requested_at') or '-'))
+           len(eligible) if eligible else '全扫', only_phone or '-',
+           task.get('requested_at') or '-'))
     t0 = time.time()
     try:
         # only_with_rt=True：只保活带 refreshToken 的号（与平台原默认一致）
         payload = ka.run_keepalive(merchant_id=mid, limit=limit,
                                    min_interval_hours=min_hours,
                                    do_launch=do_launch, only_with_rt=True,
-                                   redis_client=REDIS, eligible=eligible)
+                                   redis_client=REDIS, eligible=eligible,
+                                   only_phone=only_phone, account_nos=account_nos)
     except Exception as e:
         log('■ 执行异常 mid=%s: %s' % (mid, e))
         _write_error_last(mid, e)

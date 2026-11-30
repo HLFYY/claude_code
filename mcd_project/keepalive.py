@@ -46,11 +46,18 @@ PLATFORM_API = os.environ.get('MCD_PLATFORM_API',
 CLIENT_TOKEN_TMPL = 'mkt:{env}:{merchant_id}:client:token'
 
 
-def report_dead_to_platform(phone, merchant_id, msg='', redis_client=None):
+def report_dead_to_platform(phone, merchant_id, msg='', redis_client=None, account_no=''):
     """sid 明确失效 → 回写平台标不可用。返回 (ok, note)；任何异常静默，不影响保活主流程。
 
     只在 dead（明确 401/登录失效）时调用；unknown（代理/网络抖动）绝不回写，
-    否则一次代理故障就把好号标死。凭据 field（手机号）即平台 account_no（绝大多数一致）。
+    否则一次代理故障就把好号标死。
+
+    ★ account_no（2026-11-30 修）：平台的 account_no **未必等于手机号**——
+      导入时没手机号的号用的是临时号（acc_00000456 这种），手机号是后回填的。
+      保活手里只有手机号（凭据 hash 的 field），拿它当 account_no 回写 → 平台查不到
+      → HTTP 400 → 账号永远标不死，还留在 status=1 池子里被派号（457 实测踩到）。
+      平台入队时会把「凭据 field(手机号) → 平台 account_no」映射一起带下来，优先用它；
+      拿不到映射才退回手机号（老任务没有这个字段，兼容）。
     """
     try:
         import requests
@@ -59,8 +66,12 @@ def report_dead_to_platform(phone, merchant_id, msg='', redis_client=None):
         tok = (r.get(CLIENT_TOKEN_TMPL.format(env=env, merchant_id=merchant_id)) or '').strip()
         if not tok:
             return False, '平台令牌为空'
-        payload = {'account_no': phone, 'ok': False,
-                   'error': ('保活检测 sid 失效: ' + str(msg or ''))[:300]}
+        payload = {'account_no': (str(account_no or '').strip() or phone), 'ok': False,
+                   'error': ('保活检测 sid 失效: ' + str(msg or ''))[:300],
+                   # lookup_phone（2026-11-30）：完整手机号兜底。
+                   # 平台 account_no 可能是 acc_ 临时号，94 侧只有手机号；
+                   # 平台拿 account_no 查不到时，会用这个手机号再定位一次。
+                   'lookup_phone': phone}
         resp = requests.post(PLATFORM_API + '/accounts/verify-result',
                              json=payload, headers={'X-Client-Token': tok}, timeout=10)
         if resp.status_code != 200:
@@ -86,16 +97,17 @@ KEEPALIVE_WORKERS = 4
 # 友盟设备级 token（与下单客户端 UMENG_DEVICE_TOKEN 同值；设备级、非账号级）
 UMENG_DEVICE_TOKEN = 'AmbPB-Ggfah3sGoPm8Eb3F7sj40My522jpZEuI6VjoGt'
 
-# 模拟启动要发的动作（按真机 11-23 抓包 16:42:01~16:42:10 的启动段）
-# 顺序不重要（并发发），但「拉配置」单独预热、其余并发。
-#   拉配置   /bff/common/normal/config       真机 16:42:01.505（第一个业务请求）
-#   主页     /bff/portal/home/index          真机 16:42:09.404 + 09.483（调了两次）
-#   会员     /bff/member/user/portal/v2      真机 16:42:09.962
-#   通知上报 /bff/mc/remind/login/submit     真机 16:42:06.797
-#   设备上报 /bff/member/device/collect      真机 16:42:10.870
-#   （附近门店 /bff/store/stores/vicinity 用户 2026-11-24 要求去掉：保活只需要
-#     「这个号今天打开过 App」的痕迹，附近门店既慢又和账号无关）
-BOOT_ACTIONS = ('拉配置', '主页', '会员', '通知', '设备')
+# ★ 模拟启动的动作表不在这里（2026-11-30 清理）：
+#   早先这里定义过 BOOT_ACTIONS = ('拉配置','主页','会员','通知','设备')，但真表早已
+#   搬到 mcd_project/mimic_actions.py 的 ACTIONS（全量 29 个动作、6 批错峰），
+#   fake_launch() 统一走 mimic_actions.run_mimic()，BOOT_ACTIONS 无人引用。
+#   留着会误导人以为保活只发 5 个动作（2026-11-29 commit 5d651d7 已统一封装）。
+#   真机抓包对照（11-23 16:42:01~16:42:10 启动段）：
+#     /bff/common/normal/config      拉配置（真机第一个业务请求）
+#     /bff/portal/home/index         主页（真机调了两次）
+#     /bff/member/user/portal/v2     会员
+#     /bff/mc/remind/login/submit     通知上报
+#     /bff/member/device/collect      设备上报
 
 # 结果在 Redis 里的 key（24 小时过期，后台「保活设置」弹窗读它展示上次结果）
 KEEPALIVE_LAST_KEY_TMPL = 'mkt:prod:{merchant_id}:keepalive:last'
@@ -311,7 +323,10 @@ def fake_launch(token, sid, d='', city='', province='', store_code='', city_code
         except Exception as e:
             return False, type(e).__name__ + ':' + str(e)[:40]
 
-    return mimic_actions.run_mimic(_executor, ctx, profile='live')
+    # ★ logger 必须传（2026-11-30 修）：之前没传 → run_mimic 里 `if logger:` 不成立
+    #   → 16 个启动动作的逐条成败一行都不落日志，只有 Redis 结果里的 launch_detail
+    #   能看到（300 字截断、且下一次保活就覆盖）。排查"保活到底发了什么"时完全瞎。
+    return mimic_actions.run_mimic(_executor, ctx, profile='live', logger=log_info)
 
 
 
@@ -409,7 +424,13 @@ def keepalive_account(phone, merchant_id, city='', province='', proxies=None):
 
     mgr = LoginManager(phone, None, True, city or None, None, None, None,
                        merchant_id, province or None, None)
-    token, sid, meddy = mgr.load_credentials()
+    # ★ 不再重复调 load_credentials()（2026-11-30 修）：LoginManager.__init__ 内部已经
+    #   load_credentials 过一次（login_manager.py:244），再调一次会让
+    #   「✓ 找到已保存的凭证」每个号打两遍，看着像跑了两次。load_credentials 会把
+    #   token/sid/meddy_id 写进实例属性，这里直接取属性即可。
+    token = str(getattr(mgr, 'token', '') or '')
+    sid = str(getattr(mgr, 'sid', '') or '')
+    meddy = str(getattr(mgr, 'meddy_id', '') or '')
     rt = str(getattr(mgr, 'refresh_token', '') or '').strip()
     d = mgr.d or ''
     if not (token and sid):
@@ -563,7 +584,10 @@ def launch_account(phone, merchant_id, city='', province='', proxies=None):
 
     mgr = LoginManager(phone, None, True, city or None, None, None, None,
                        merchant_id, province or None, None)
-    token, sid, _meddy = mgr.load_credentials()
+    # 同 keepalive_account：__init__ 已 load_credentials，这里直接取属性，别打两遍日志。
+    token = str(getattr(mgr, 'token', '') or '')
+    sid = str(getattr(mgr, 'sid', '') or '')
+    _meddy = str(getattr(mgr, 'meddy_id', '') or '')
     d = str(cred.get('d') or '') or (mgr.d or '')
     if not (token and sid):
         return {'phone': phone, 'merchant_id': merchant_id, 'city': city,
@@ -640,7 +664,7 @@ def _prewarm_city_ctx(r, merchant_id=''):
                 from login_manager import LoginManager
                 mgr = LoginManager(phone, None, True, cred.get('city') or None, None, None,
                                    None, mid, cred.get('province') or None, None)
-                mgr.load_credentials()
+                # __init__ 里已 load_credentials（login_manager.py:244），不再重复调
                 mgr.apply_location(cred.get('province') or None, cred.get('city') or None)
                 px = mgr.get_login_proxy(is_send_code=False)
                 ctx = get_city_context(token, sid, px)
@@ -651,13 +675,66 @@ def _prewarm_city_ctx(r, merchant_id=''):
     return False
 
 
-def run_keepalive(merchant_id='', limit=0, min_interval_hours=20, do_launch=True,
+def _mark_keepalive(r, key, phone, ok, state):
+    """回写凭据里的保活标记（keepalive_at / keepalive_ok / keepalive_state）。
+
+    ★ 用 WATCH 乐观锁（2026-11-30 改）：原来是把扫描时的旧 cred 直接 hset 覆盖整个 field，
+      这期间若 mcd_server / 下单客户端刷新过 sid 或 refresh_token，会被这一下覆盖回旧值
+      → 刚续上的新会话当场作废。现在改成：watch → 重新读最新值 → 只改这 3 个字段 → multi/execute。
+
+    返回 True=写成功，False=写失败（失败不影响保活主流程）。
+    """
+    pipe = None
+    try:
+        from datetime import datetime
+        pipe = r.pipeline()
+        pipe.watch(key)
+        cur_raw = pipe.hget(key, phone)
+        cur = {}
+        if cur_raw:
+            try:
+                cur = json.loads(cur_raw) or {}
+            except Exception:
+                cur = {}
+        if not isinstance(cur, dict):
+            cur = {}
+        cur['keepalive_at'] = datetime.now().isoformat()
+        cur['keepalive_ok'] = bool(ok)
+        cur['keepalive_state'] = state
+        pipe.multi()
+        pipe.hset(key, phone, json.dumps(cur, ensure_ascii=False))
+        pipe.execute()
+        return True
+    except Exception:
+        return False
+    finally:
+        if pipe is not None:
+            try:
+                pipe.reset()
+            except Exception:
+                pass
+
+
+def run_keepalive(merchant_id='', limit=0, min_interval_hours=6, do_launch=True,
                   only_with_rt=False, redis_client=None, workers=0, only_phone='',
-                  eligible=None):
+                  eligible=None, account_nos=None):
     """批量保活。
 
     只做有 refreshToken 的号（用户 2026-11-24 定）：有 rt 才走真机那条 session/refresh 链路；
     没有 rt 的号 session/refresh 调不了，留给验活链路处理。
+
+    ★ min_interval_hours 默认 20 → 6（2026-11-30 改）：
+      20h 去重 + 每天固定点跑一次 = 实际保活间隔 48 小时，而实测 sid 会在这之前就作废
+      （2026-11-30：11-30 11:30 定时保活 skipped=5 total=0，5 个号全被 20h 挡掉，
+      而它们在 13:46 手动保活时已全部 401）。6h < 实际寿命的一半，保证不会整批漏掉。
+
+    ★ only_phone（2026-11-30 新增）：单号保活。指定后只跑这一个号，
+      并且**绕过 eligible 过滤**——eligible 是平台按 status=1 筛的，
+      已经标成不可用(status=2)的死号反而最需要单独保活一次确认。
+
+    ★ account_nos（2026-11-30 新增）：{凭据 field(手机号) → 平台 account_no} 映射。
+      平台 account_no 未必等于手机号（导入时没手机号的号是 acc_ 临时号），
+      拿手机号回写平台会 400。映射由平台入队时带下来，见 admin_keepalive.go。
 
     ★ 号级并发（用户 2026-11-24 要求「整体就是较快的，完成每个号的保活请求」）：
       各号之间完全独立（不同号、不同凭据、不同代理），所以号级并发而不是号级串行。
@@ -670,13 +747,15 @@ def run_keepalive(merchant_id='', limit=0, min_interval_hours=20, do_launch=True
     """
     r = redis_client or _r()
     t_start = time.time()  # 结果写回 Redis 时要带上耗时，后台弹窗显示「用时 Xs」
-    stats = {'total': 0, 'alive': 0, 'dead': 0, 'unknown': 0,
+    stats = {'total': 0, 'alive': 0, 'dead': 0, 'unknown': 0, 'skipped': 0,
              'launch_ok': 0, 'launch_total': 0}
     details = []
     errors = []
     total_creds = 0
     with_rt = 0
     pattern = CREDENTIALS_KEY_TMPL.format(merchant_id='*')
+    only_phone = str(only_phone or '').strip()
+    acc_nos = {str(k): str(v) for k, v in (account_nos or {}).items()}
 
     # 预热城市上下文（get_all_cities 一次 2~3 秒，批量时只拉一次，后面命中缓存）
     if do_launch:
@@ -689,6 +768,10 @@ def run_keepalive(merchant_id='', limit=0, min_interval_hours=20, do_launch=True
     # eligible（2026-11-27）：平台入队时给的「可用账号」凭据 field 名单。
     # 非空时只保活名单里的号（跳过不可用/封禁/权益受限号）；None/空 = 老任务，照旧全扫。
     eligible_set = set(str(x) for x in eligible) if eligible else None
+    # 单号保活（only_phone）不受 eligible 限制：eligible 是平台按 status=1 筛的，
+    # 而已经标成不可用的死号恰恰最需要单独保一次确认（2026-11-30 加）。
+    if only_phone:
+        eligible_set = None
     targets = []
     for key in r.scan_iter(match=pattern, count=200):
         parts = str(key).split(':')
@@ -731,11 +814,11 @@ def run_keepalive(merchant_id='', limit=0, min_interval_hours=20, do_launch=True
                 try:
                     from datetime import datetime
                     if (datetime.now() - datetime.fromisoformat(last)).total_seconds() < min_interval_hours * 3600:
-                        stats['skipped'] = stats.get('skipped', 0) + 1
+                        stats['skipped'] += 1
                         continue
                 except Exception:
                     pass
-            targets.append((key, mid, phone, city, province, cred))
+            targets.append((key, mid, phone, city, province, cred, acc_nos.get(phone, '')))
         if limit and len(targets) >= limit:
             break
 
@@ -754,25 +837,19 @@ def run_keepalive(merchant_id='', limit=0, min_interval_hours=20, do_launch=True
 
     # ---- 2) 号级并发保活 ----
     def _one(t):
-        key, mid, phone, city, province, cred = t
+        key, mid, phone, city, province, cred, account_no = t
         try:
             res = keepalive_account(phone, mid, city=city, province=province)
         except Exception as e:
             res = {'phone': phone, 'ok': False, 'state': 'unknown',
                    'msg': '%s: %s' % (type(e).__name__, str(e)[:80]), 'launch': None}
-        # 回写凭据的保活标记
-        try:
-            from datetime import datetime
-            cred['keepalive_at'] = datetime.now().isoformat()
-            cred['keepalive_ok'] = bool(res.get('ok'))
-            cred['keepalive_state'] = res.get('state')
-            r.hset(key, phone, json.dumps(cred, ensure_ascii=False))
-        except Exception:
-            pass
+        # 回写凭据的保活标记（WATCH 乐观锁，见 _mark_keepalive 注释）
+        _mark_keepalive(r, key, phone, res.get('ok'), res.get('state'))
         # sid 明确失效（dead）→ 回写平台标「不可用」，下次入队不再派它。
         # unknown（代理/网络抖动）不回写，避免误杀好号。verify-result 幂等，重复跑安全。
         if res.get('state') == 'dead':
-            dok, dnote = report_dead_to_platform(phone, mid, res.get('msg', ''), r)
+            dok, dnote = report_dead_to_platform(phone, mid, res.get('msg', ''), r,
+                                                 account_no=account_no)
             res['dead_reported'] = dok
             if not dok:
                 log_info('⚠ 保活 dead 回写平台失败 %s: %s' % (phone, dnote))

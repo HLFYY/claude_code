@@ -358,27 +358,33 @@ def maintenance_keepalive():
       3) 只处理有 refreshToken 的号（没 rt 的号 session/refresh 调不了）
     结果写 Redis mkt:prod:{商户}:keepalive:last（24h 过期），后台「保活设置」弹窗读它。
 
-    入参（均可选）：merchant_id / limit(0=不限) / min_interval_hours(默认20) /
-                   do_launch(默认 true，是否做模拟启动) / only_with_rt(默认 true)
+    入参（均可选）：merchant_id / limit(0=不限) / min_interval_hours(默认6) /
+                   do_launch(默认 true，是否做模拟启动) / only_with_rt(默认 true) /
+                   only_phone(只保活这一个号) / account_nos({手机号→平台account_no})
     返回：stats + details
     """
     import keepalive as ka
     body = request.get_json(silent=True) or {}
     only_merchant = str(body.get('merchant_id') or '').strip()
     only_phone = str(body.get('only_phone') or '').strip()
+    account_nos = body.get('account_nos')
+    if not isinstance(account_nos, dict) or not account_nos:
+        account_nos = None
     try:
         limit = int(body.get('limit') or 0)
     except Exception:
         limit = 0
     # ⚠️ 不能用 `body.get(...) or 20`：显式传 0（=不去重，本次全跑）会被当成「没传」变成 20，
     #    导致「立即执行一次」看起来跑了、实际把号全 skip 掉（2026-11-24 实测踩到）。
+    # ⚠️ 默认 20 → 6（2026-11-30）：20h 去重会让每天固定点的定时保活整批跳过，
+    #    而 sid 在那之前就作废了（11-30 实测 skipped=5 total=0）。
     if body.get('min_interval_hours') is None:
-        min_hours = 20.0
+        min_hours = 6.0
     else:
         try:
             min_hours = float(body.get('min_interval_hours'))
         except Exception:
-            min_hours = 20.0
+            min_hours = 6.0
     do_launch = body.get('do_launch')
     do_launch = True if do_launch is None else bool(do_launch)
     only_with_rt = body.get('only_with_rt')
@@ -388,7 +394,7 @@ def maintenance_keepalive():
     try:
         payload = ka.run_keepalive(merchant_id=only_merchant, limit=limit, only_phone=only_phone,
                                    min_interval_hours=min_hours, do_launch=do_launch,
-                                   only_with_rt=only_with_rt)
+                                   only_with_rt=only_with_rt, account_nos=account_nos)
     except Exception as e:
         app.logger.error('[keepalive] 执行失败: %s' % e)
         return jsonify({'success': False, 'message': '保活执行失败: %s' % e}), 500
