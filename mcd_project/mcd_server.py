@@ -211,6 +211,136 @@ def _device_via_proxy(lm, attempts=3):
     return fetch_d_for_login(lm, attempts=attempts, timeout=15)
 
 
+# ========== 任务级 d 预热池（2026-11-30） ==========
+# 为什么要有它：农场刚造出来的 d 拿去发码，数美判「环境异常」707053。
+# 实测门槛（2026-11-30，同一号同一代理）：3s/8s/15s/30s 全 707053，60s 起正常。
+# 所以 d 不能等发码时才造 —— 注册任务一开始就异步按「任务 + 省份/城市」预造一批，
+# 靠取号/排队的自然耗时完成老化；发码时直接 pop 一个早就够老的。
+#
+# 与后台 D 值池的区别（用户 2026-11-30 定）：
+#   后台池的 d 是在农场自己的出口上造的，出生地与账号属地无关，注册出来的号一天就掉线；
+#   这里每个 d 都用**任务省份/城市的一条代理**去造，出生地正确。
+# 代理用完即死没关系 —— 实测「d 出生 IP ≠ 发码 IP」不影响发码，所以发码不再 pin 代理。
+DPREP_MIN_AGE = int(os.getenv('MCD_DPREP_MIN_AGE', '60'))    # d 至少放多少秒才能用
+DPREP_TTL = int(os.getenv('MCD_DPREP_TTL', str(2 * 3600)))   # 任务级列表过期（任务停了就自动丢）
+
+
+def _dprep_key(merchant_id, task_id):
+    return 'mkt:prod:%s:dprep:%s' % (merchant_id, task_id)
+
+
+def _prep_one_d(lm):
+    """造 1 个 d：取该城市一条新代理 → 农场带 ?proxy 生成。返回 dict（含 born_at）。
+
+    is_send_code=True 本身就会强制换新代理，所以同一个 lm 连续调就是「一个 d 一条代理」。
+    """
+    from d_farm import fetch_d_for_login
+    dev, px = fetch_d_for_login(lm, attempts=2, timeout=15)
+    dev['born_at'] = time.time()
+    dev['proxy'] = px
+    return dev
+
+
+def _prepare_d_worker(merchant_id, task_id, province, city, count, proxy_source, min_age):
+    """后台线程：把 count 个 d 造进任务列表（FIFO：LPUSH 入头、RPOP 取尾=最老）。"""
+    key = _dprep_key(merchant_id, task_id)
+    ok = fail = 0
+    try:
+        lm = LoginManager('prep_%s' % task_id, use_redis=True, city=city or None,
+                          province=province or None, merchant_id=str(merchant_id),
+                          proxy_source=proxy_source)
+    except Exception as e:
+        app.logger.error(f"[prepare_d] task={task_id} 初始化 LoginManager 失败: {e}")
+        return
+    for i in range(count):
+        try:
+            dev = _prep_one_d(lm)
+            dev['province'] = province or ''
+            dev['city'] = city or ''
+            _cap_redis.lpush(key, json.dumps(dev, ensure_ascii=False))
+            _cap_redis.expire(key, DPREP_TTL)
+            ok += 1
+            app.logger.info(f"[prepare_d] task={task_id} [{i + 1}/{count}] ✓ d={dev['d'][:16]}… "
+                            f"proxy={dev['proxy']}")
+        except Exception as e:
+            fail += 1
+            app.logger.warning(f"[prepare_d] task={task_id} [{i + 1}/{count}] ✗ {e}")
+            # 连续失败说明这个城市取不到代理/农场挂了，别把线程耗死
+            if fail >= 3 and ok == 0:
+                app.logger.error(f"[prepare_d] task={task_id} 连续 {fail} 次失败，放弃预热"
+                                 f"（该号会走现场造 d + 等待 {min_age}s 的兜底）")
+                break
+    app.logger.info(f"[prepare_d] task={task_id} 结束：成功 {ok} 失败 {fail}（列表={_cap_redis.llen(key)}）")
+
+
+def _pop_ready_d(merchant_id, task_id, min_age):
+    """从任务列表取一个「已经放够 min_age 秒」的 d；没有就返回 None。
+
+    FIFO：列表尾是最早造的。尾部那个都还没够老 → 整批都没够老，直接返回 None。
+    坏数据（json 解析失败）直接丢弃，不卡住后面。
+    """
+    key = _dprep_key(merchant_id, task_id)
+    for _ in range(5):      # 最多跳过 5 条坏数据
+        raw = _cap_redis.rpop(key)
+        if not raw:
+            return None
+        try:
+            item = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(item, dict) or not item.get('d'):
+            continue
+        age = time.time() - float(item.get('born_at') or 0)
+        if age >= min_age:
+            item['_age'] = int(age)
+            return item
+        # 太新：放回尾部（下次还是它最先被取），并结束本次查询
+        _cap_redis.rpush(key, raw)
+        return None
+    return None
+
+
+@app.route('/api/login/prepare_d', methods=['POST'])
+def login_prepare_d():
+    """注册任务启动时预先造一批 d（异步，立刻返回）。
+
+    body: {task_id, merchant_id, province, city, count, proxy_source}
+    每个 d 都用该省份/城市的一条代理去农场造，出生地就是账号属地；造完入任务级列表
+    mkt:prod:{merchant}:dprep:{task_id}（FIFO + 2h 过期，任务停了自动丢）。
+    发码时 send_code 从这里 pop 一个早就够老的，避免「刚造出来就用」的 707053。
+    """
+    body = request.get_json(silent=True) or {}
+    task_id = str(body.get('task_id') or '').strip()
+    city = str(body.get('city') or '').strip()
+    province, merchant_id, proxy_source = _biz_params(body)   # province 也从 body 取
+    try:
+        count = int(body.get('count') or 0)
+    except Exception:
+        count = 0
+    if not task_id or count <= 0:
+        return jsonify({'success': False, 'message': '缺少 task_id 或 count'}), 400
+    count = min(count, 60)   # 单次上限：一个任务最多预造 60 个，防手滑
+    key = _dprep_key(merchant_id, task_id)
+    existing = _cap_redis.llen(key)
+    # 同一任务重复下单（脚本重连/重启）时不重复造：已有够多就直接返回
+    if existing >= count:
+        app.logger.info(f"[prepare_d] task={task_id} 已有 {existing} 个，跳过")
+        return jsonify({'success': True, 'data': {'queued': False, 'existing': existing,
+                                                 'min_age': DPREP_MIN_AGE}})
+    import threading
+    threading.Thread(target=_prepare_d_worker,
+                     args=(merchant_id, task_id, province, city, count - existing,
+                           proxy_source, DPREP_MIN_AGE),
+                     daemon=True,
+                     name='prepare_d_%s' % task_id).start()
+    app.logger.info(f"[prepare_d] task={task_id} 开始预造 {count - existing} 个 d "
+                    f"（province={province} city={city} merchant={merchant_id}；"
+                    f"已有 {existing}）")
+    return jsonify({'success': True, 'data': {'queued': True, 'existing': existing,
+                                             'to_make': count - existing,
+                                             'min_age': DPREP_MIN_AGE}})
+
+
 @app.route('/api/login/send_code', methods=['POST'])
 def login_send_code():
     """发送验证码"""
@@ -255,12 +385,25 @@ def login_send_code():
     pinned_proxy = ''
     if d_via_proxy:
         # 过代理造 d：不 claim 设备池、不写回池子（用户定：一次一用）。
-        # 农场只给 d 不给 token → token 现生成，worker 里会再刷新并落凭据。
+        # ★ 优先从任务级预热池取（任务开始时异步造的，早就够老）；
+        #   池里没货才现场造，并等它放够 DPREP_MIN_AGE 秒 —— 实测「刚造好就用」必 707053。
         try:
             from mcd_api import set_active_d, generate_token
             _lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
             eff_province, eff_city = _lm.apply_location(province, city)
-            _dev, pinned_proxy = _device_via_proxy(_lm, attempts=3)
+            _task_id = str(data.get('task_id') or '').strip()
+            _dev = _pop_ready_d(merchant_id, _task_id, DPREP_MIN_AGE) if _task_id else None
+            if _dev:
+                _src = '预热池(已放 %ss)' % _dev.get('_age')
+            else:
+                _t_born = time.time()
+                _dev, _px = _device_via_proxy(_lm, attempts=3)
+                _wait = DPREP_MIN_AGE - (time.time() - _t_born)
+                if _wait > 0:
+                    app.logger.info(f"[send_code] {phone} 预热池无可用 d，现场造后等 "
+                                    f"{_wait:.0f}s 老化（否则必 707053）")
+                    time.sleep(_wait + 2)
+                _src = '现场造(等%s)' % DPREP_MIN_AGE
             _lm.d = _dev['d']
             _lm.token = generate_token()
             _lm.device_id = str(_dev.get('device_id') or '')[:12]
@@ -269,9 +412,12 @@ def login_send_code():
             except Exception:
                 pass
             _lm._persist_device(_lm.d, _lm.device_id)
-            app.logger.info(f"[send_code] {phone} D值过代理 新d={_lm.d[:16]}… "
-                            f"len={len(_lm.d)} farm_ip={_dev.get('ip')} "
-                            f"pinned={pinned_proxy}（发码将钉同一出口）")
+            # ★ 不再 pin 代理（2026-11-30 实测）：d 出生 IP ≠ 发码 IP 不影响发码
+            #   （池里那批 d 出生在农场出口，用天津代理发码正常）；而预造时那条短效代理
+            #   到发码时早死了，pin 它反而必定「代理连接失败」。发码让 worker 自己取同城代理。
+            pinned_proxy = ''
+            app.logger.info(f"[send_code] {phone} D值过代理 [{_src}] d={_lm.d[:16]}… "
+                            f"len={len(_lm.d)} 出生代理={_dev.get('proxy')} city={eff_city}")
         except Exception as e:
             app.logger.error(f"[send_code] {phone} D值过代理失败: {e}")
             return jsonify({'success': False, 'message': f'D值过代理失败: {e}'}), 502
