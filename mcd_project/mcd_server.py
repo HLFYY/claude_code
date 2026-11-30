@@ -202,6 +202,15 @@ def _status_of(phone):
 
 # ========== 登录相关接口 ==========
 
+def _device_via_proxy(lm, attempts=3):
+    """用短效代理向 173 农场申请数美设备指纹 d（注册任务「D 值过代理」）。
+
+    实现在 d_farm.fetch_d_for_login（放那边是为了能脱离 flask 单测）。
+    """
+    from d_farm import fetch_d_for_login
+    return fetch_d_for_login(lm, attempts=attempts, timeout=15)
+
+
 @app.route('/api/login/send_code', methods=['POST'])
 def login_send_code():
     """发送验证码"""
@@ -212,6 +221,11 @@ def login_send_code():
     # 造 d 的出口 IP 与发码出口 IP 完全对齐（设备池预造的 d 是批量+随机城市造的，
     # 注册判 706070「设备环境异常」）。发码入队时带 pinned_proxy，worker 用同一代理。
     fresh_device = bool(data.get('fresh_device', False))
+    # d_via_proxy（2026-11-30 注册任务「D 值过代理」）：用本次发码的短效代理去 173 农场
+    # 现场申请 d，让「造 d 的出口 IP」与「发码的出口 IP」是同一个。
+    # 设备池里预造的 d 是在农场自己的住宅出口生成的，与注册代理不同源，
+    # 数美按 d+IP 一致性判定 → 706070「设备环境异常」。勾了这个开关就完全绕开池子。
+    d_via_proxy = bool(data.get('d_via_proxy', False))
     city = data.get('city')  # 新增：获取城市参数
     province, merchant_id, proxy_source = _biz_params(data)  # 省份/商户ID/代理源
 
@@ -239,7 +253,29 @@ def login_send_code():
     # use_new_device=True 时换新设备(旧设备标记失效)。失败不阻断发码(worker 侧仍会用现有 d)。
     eff_province, eff_city = province, city
     pinned_proxy = ''
-    if fresh_device:
+    if d_via_proxy:
+        # 过代理造 d：不 claim 设备池、不写回池子（用户定：一次一用）。
+        # 农场只给 d 不给 token → token 现生成，worker 里会再刷新并落凭据。
+        try:
+            from mcd_api import set_active_d, generate_token
+            _lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+            eff_province, eff_city = _lm.apply_location(province, city)
+            _dev, pinned_proxy = _device_via_proxy(_lm, attempts=3)
+            _lm.d = _dev['d']
+            _lm.token = generate_token()
+            _lm.device_id = str(_dev.get('device_id') or '')[:12]
+            try:
+                set_active_d(_lm.d)
+            except Exception:
+                pass
+            _lm._persist_device(_lm.d, _lm.device_id)
+            app.logger.info(f"[send_code] {phone} D值过代理 新d={_lm.d[:16]}… "
+                            f"len={len(_lm.d)} farm_ip={_dev.get('ip')} "
+                            f"pinned={pinned_proxy}（发码将钉同一出口）")
+        except Exception as e:
+            app.logger.error(f"[send_code] {phone} D值过代理失败: {e}")
+            return jsonify({'success': False, 'message': f'D值过代理失败: {e}'}), 502
+    elif fresh_device:
         # 现场造设备：用该城市代理调数美 deviceprofile/v4 拿新 d，绑定到本号，
         # 并把该代理钉给 worker（发码必须同 IP，否则 IP 对齐白做）
         try:
