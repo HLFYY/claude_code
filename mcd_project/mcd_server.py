@@ -245,8 +245,12 @@ def _prepare_d_worker(merchant_id, task_id, province, city, count, proxy_source,
     """后台线程：把 count 个 d 造进任务列表（FIFO：LPUSH 入头、RPOP 取尾=最老）。"""
     key = _dprep_key(merchant_id, task_id)
     ok = fail = 0
+    # ⚠️ LoginManager 只接受「11 位手机号」或 `acc_` 前缀的内部编号（login_manager.py:177），
+    #    这里只是拿它当凭证/代理绑定用的 key，不会真登录，所以用 acc_prep_ 前缀的假编号。
+    #    （2026-11-30 线上踩过：写成 'prep_90' 直接抛 ValueError，整个预热池静默失效，
+    #      每个号都退回「现场造 + 等 60 秒」。）
     try:
-        lm = LoginManager('prep_%s' % task_id, use_redis=True, city=city or None,
+        lm = LoginManager('acc_prep_%s' % task_id, use_redis=True, city=city or None,
                           province=province or None, merchant_id=str(merchant_id),
                           proxy_source=proxy_source)
     except Exception as e:
@@ -398,6 +402,7 @@ def login_send_code():
             else:
                 _t_born = time.time()
                 _dev, _px = _device_via_proxy(_lm, attempts=3)
+                _dev['proxy'] = _px          # 只为日志好排查（这个 d 出生在哪条代理上）
                 _wait = DPREP_MIN_AGE - (time.time() - _t_born)
                 if _wait > 0:
                     app.logger.info(f"[send_code] {phone} 预热池无可用 d，现场造后等 "
