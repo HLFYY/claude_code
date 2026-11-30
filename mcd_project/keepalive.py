@@ -663,8 +663,16 @@ def _prewarm_city_ctx(r, merchant_id=''):
             try:
                 from login_manager import LoginManager
                 mgr = LoginManager(phone, None, True, cred.get('city') or None, None, None,
-                                   None, mid, cred.get('province') or None, None)
-                # __init__ 里已 load_credentials（login_manager.py:244），不再重复调
+                                   None, mid, cred.get('province') or None, None,
+                                   autoload=False)
+                # 凭据在这一层已经读到了（cred），不用让 __init__ 再自动 load 一次：
+                # 既省一次 Redis 读，也少一行「✓ 找到已保存的凭证」日志
+                #（同一个号短时间打两遍，看着像跑了两次 —— 2026-11-30 用户问过这个）。
+                mgr.token = token
+                mgr.sid = sid
+                mgr.d = str(cred.get('d') or '')
+                mgr.province_bound = str(cred.get('province') or '')
+                mgr.city_bound = str(cred.get('city') or '')
                 mgr.apply_location(cred.get('province') or None, cred.get('city') or None)
                 px = mgr.get_login_proxy(is_send_code=False)
                 ctx = get_city_context(token, sid, px)

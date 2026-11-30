@@ -153,7 +153,8 @@ class LoginManager:
 
     def __init__(self, phone: str, credentials_file: str = None, use_redis: bool = True, city: str = None,
                  proxy_pool=None, binding_manager=None, failure_handler=None,
-                 merchant_id: str = None, province: str = None, proxy_source: str = None):
+                 merchant_id: str = None, province: str = None, proxy_source: str = None,
+                 autoload: bool = True):
         """
         初始化登录管理器
 
@@ -165,6 +166,11 @@ class LoginManager:
             proxy_pool: ProxyPool 实例（可选，不传则自动创建）
             binding_manager: AccountProxyBinding 实例（可选，不传则自动创建）
             failure_handler: ProxyFailureHandler 实例（可选，不传则自动创建）
+            autoload: 是否构造时自动 load_credentials（默认 True）。
+                ★ 2026-11-30 新增：传 False 可跳过自动加载 —— 保活预热城市上下文时
+                  已经从 Redis 读到了凭据，再让 __init__ 自动加载一次会白读一遍 Redis
+                  并多打一行「✓ 找到已保存的凭证」，同一个号短时间内出现两次，
+                  看着像跑了两次（保活 worker 日志里最常见的一处误解来源）。
         """
         # phone 在这里只是凭证 key(Redis field / 代理绑定 key / 设备池 key),不参与真实登录发码。
         # 平台的无手机号账号用内部编号(如 acc_000120)当 key 传入,不是 11 位手机号 → 放行 acc_ 前缀。
@@ -240,8 +246,9 @@ class LoginManager:
             self.failure_handler = ProxyFailureHandler()
 
         # 注意：不再"构造即绑定"静态代理。绑定时机改为【登录成功后】(见 get_login_proxy)。
-        # 自动加载已保存的凭证（如果存在）
-        self.load_credentials()
+        # 自动加载已保存的凭证（如果存在）；autoload=False 时跳过（调用方自己填）。
+        if autoload:
+            self.load_credentials()
 
     def apply_location(self, req_province: Optional[str], req_city: Optional[str]) -> Tuple[str, str]:
         """
