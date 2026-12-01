@@ -304,6 +304,94 @@ def _pop_ready_d(merchant_id, task_id, min_age):
     return None
 
 
+# ========== 接码平台测试（后台「接码测试」tab） ==========
+# 复用注册脚本同款适配层（sms_providers.py / register_worker.LingyunSms），
+# 保证后台测到的取号/取码行为 = 注册任务真实行为。配置由平台从库里读好后传过来，
+# 不落库、不写 Redis；出网仍走 94（直连，与注册脚本一致）。
+
+SMS_TEST_DIR = '/home/pi/work/mcd_order_client'
+if os.path.isdir(SMS_TEST_DIR) and SMS_TEST_DIR not in sys.path:
+    sys.path.insert(0, SMS_TEST_DIR)
+
+
+def _sms_test_provider(body):
+    """按平台配置构造接码适配器。返回 (sms, err_msg)。"""
+    provider = str(body.get('provider') or 'lingyun').strip().lower()
+    plat = {
+        'provider': provider,
+        'api_key': str(body.get('api_key') or '').strip(),
+        'keyword': str(body.get('keyword') or '麦当劳').strip(),
+        'extra': str(body.get('extra') or '').strip(),
+        'cookie': str(body.get('cookie') or '').strip(),
+    }
+    try:
+        if provider in ('', 'lingyun'):
+            from register_worker import LingyunSms
+            return LingyunSms(api_key=plat['api_key'], keyword=plat['keyword'],
+                              cookie=plat['cookie']), ''
+        from sms_providers import make_provider, mask_private
+        return make_provider(plat), ''
+    except Exception as e:
+        try:
+            from sms_providers import mask_private
+            msg = mask_private(str(e))
+        except Exception:
+            msg = str(e)
+        return None, msg
+
+
+@app.route('/api/sms/take', methods=['POST'])
+def sms_take():
+    """后台接码测试：取号。body: {provider, api_key, keyword, extra, cookie}
+    返回 {success, data:{order_no, number}, message}。出错文案脱敏。"""
+    body = request.get_json(silent=True) or {}
+    sms, err = _sms_test_provider(body)
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    try:
+        order_no, number = sms.create_order()
+        return jsonify({'success': True,
+                        'data': {'order_no': str(order_no), 'number': str(number)},
+                        'message': ''})
+    except Exception as e:
+        try:
+            from sms_providers import mask_private
+            msg = mask_private(str(e))
+        except Exception:
+            msg = str(e)
+        app.logger.warning(f'[sms_test] 取号失败 provider={body.get("provider")}: {msg}')
+        return jsonify({'success': False, 'message': msg}), 400
+
+
+@app.route('/api/sms/code', methods=['POST'])
+def sms_code():
+    """后台接码测试：查验证码。
+    body: {provider, api_key, keyword, extra, cookie, order_no, timeout(秒)}
+    返回 {success, data:{code}, message}。code 为空 = 等待中/超时（不算失败）。"""
+    body = request.get_json(silent=True) or {}
+    order_no = str(body.get('order_no') or '').strip()
+    if not order_no:
+        return jsonify({'success': False, 'message': '缺少订单号'}), 400
+    try:
+        timeout = max(3, min(int(body.get('timeout') or 60), 80))  # 压在 gunicorn --timeout 100 内
+    except Exception:
+        timeout = 60
+    sms, err = _sms_test_provider(body)
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    try:
+        code = sms.poll_code(order_no, timeout=timeout)
+        return jsonify({'success': True, 'data': {'code': str(code or '')}, 'message': ''})
+    except Exception as e:
+        try:
+            from sms_providers import mask_private
+            msg = mask_private(str(e))
+        except Exception:
+            msg = str(e)
+        app.logger.warning(f'[sms_test] 查码失败 provider={body.get("provider")}: {msg}')
+        return jsonify({'success': False, 'message': msg}), 400
+
+
 @app.route('/api/login/prepare_d', methods=['POST'])
 def login_prepare_d():
     """注册任务启动时预先造一批 d（异步，立刻返回）。
