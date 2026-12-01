@@ -448,6 +448,9 @@ def login_send_code():
     # 设备池里预造的 d 是在农场自己的住宅出口生成的，与注册代理不同源，
     # 数美按 d+IP 一致性判定 → 706070「设备环境异常」。勾了这个开关就完全绕开池子。
     d_via_proxy = bool(data.get('d_via_proxy', False))
+    # custom_d（2026-12-01 注册任务「指定 D 值」）：用户手填一个 d，注册单号时直接用它。
+    # 优先级最高：不领设备池、不现场造、不 pin 代理。用户自己保证 d 已放够老化时间。
+    custom_d = str(data.get('custom_d') or '').strip()
     city = data.get('city')  # 新增：获取城市参数
     province, merchant_id, proxy_source = _biz_params(data)  # 省份/商户ID/代理源
 
@@ -475,7 +478,28 @@ def login_send_code():
     # use_new_device=True 时换新设备(旧设备标记失效)。失败不阻断发码(worker 侧仍会用现有 d)。
     eff_province, eff_city = province, city
     pinned_proxy = ''
-    if d_via_proxy:
+    if custom_d:
+        # 指定 D 值：直接用用户给的 d，token 现生成。轻校验长度，避免格式明显不对的 d 白白浪费一次发码。
+        if len(custom_d) < 60:
+            return jsonify({'success': False,
+                            'message': '指定的 D 值格式不对（长度 %d < 60，应为一串 B 开头的设备指纹）' % len(custom_d)}), 400
+        try:
+            from mcd_api import set_active_d, generate_token
+            _lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+            eff_province, eff_city = _lm.apply_location(province, city)
+            _lm.d = custom_d
+            _lm.token = generate_token()
+            try:
+                set_active_d(_lm.d)
+            except Exception:
+                pass
+            _lm._persist_device(_lm.d, '')
+            app.logger.info(f"[send_code] {phone} 指定D值 d={custom_d[:16]}… len={len(custom_d)} "
+                            f"province={eff_province} city={eff_city}（不领池、不现场造、不 pin 代理）")
+        except Exception as e:
+            app.logger.error(f"[send_code] {phone} 指定D值失败: {e}")
+            return jsonify({'success': False, 'message': f'指定D值失败: {e}'}), 502
+    elif d_via_proxy:
         # 过代理造 d：不 claim 设备池、不写回池子（用户定：一次一用）。
         # ★ 优先从任务级预热池取（任务开始时异步造的，早就够老）；
         #   池里没货才现场造，并等它放够 DPREP_MIN_AGE 秒 —— 实测「刚造好就用」必 707053。
