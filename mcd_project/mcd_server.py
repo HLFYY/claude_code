@@ -632,6 +632,165 @@ def login_verify():
         app.logger.error(f"[login_verify] ❌ 登录失败: phone={phone}, 原因: {message}")
         return jsonify({'success': False, 'message': message}), 400
 
+@app.route('/api/login/wx_prepare', methods=['POST'])
+def login_wx_prepare():
+    """微信授权绑定-阶段1：wxCode → openid + 发短信。
+
+    时序（2026-12-06 抓包）：login/wx 拿 openid → sms/send 发码。
+    这里的「取号」由 register_worker 用接码平台完成（和普通注册一样），
+    wxCode 由 worker 从微信授权供应商取好后传进来。
+
+    入参：phone, wx_code, city, province, merchant_id, with_d(bool), custom_d(可选)
+    暂存：openid/token/d 写 Redis Hash（TTL 15 分钟），供 wx_bind 阶段读取。
+    返回：success, message（openid 已暂存，不必回传）
+    """
+    data = request.json or {}
+    phone = data.get('phone')
+    wx_code = str(data.get('wx_code') or '').strip()
+    with_d = bool(data.get('with_d', False))
+    custom_d = str(data.get('custom_d') or '').strip()
+    city = data.get('city')
+    province, merchant_id, proxy_source = _biz_params(data)
+
+    app.logger.info(f'[wx_prepare] phone={phone} with_d={with_d} city={city} province={province} merchant={merchant_id}')
+    if not phone or not wx_code:
+        return jsonify({'success': False, 'message': '缺少 phone 或 wx_code'}), 400
+
+    try:
+        from mcd_api import generate_token, set_active_d
+        lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+        lm.load_credentials()
+        lm.apply_location(province, city)
+
+        # 设备指纹 D 策略：custom_d（指定）> with_d（照逐个号换设备）> 不带（抓包实证也能过）
+        d = ''
+        token = ''
+        if custom_d:
+            if len(custom_d) < 60:
+                return jsonify({'success': False, 'message': '指定 D 值格式不对（长度 < 60）'}), 400
+            d = custom_d
+            token = generate_token()
+            lm.d, lm.token = d, token
+            try:
+                set_active_d(d)
+            except Exception:
+                pass
+            lm._persist_device(d, '')
+        elif with_d:
+            lm.ensure_device(force_new=True)   # 从 D 池领一个干净新设备（每个号换）
+            d = lm.d or ''
+            token = lm.token or generate_token()
+        else:
+            token = generate_token()           # 不带 D：随机 deviceInfoId，统一用一个
+            lm.token = token
+            lm.d = ''
+        if not token:
+            return jsonify({'success': False, 'message': '无法生成 deviceInfoId'}), 500
+
+        proxies = lm._get_proxy_dict()
+
+        # 阶段1a：login/wx → openid（未绑号时 sid/rt 为 null；已绑号则直接下发会话）
+        ok, openid, wx_sid, wx_rt, msg = mcd_api.login_wx(wx_code, token, proxies=proxies, d=d)
+        if not ok:
+            app.logger.error(f'[wx_prepare] {phone} login/wx 失败: {msg}')
+            return jsonify({'success': False, 'message': '微信授权失败: ' + str(msg)[:150]}), 400
+        if wx_sid:
+            # 这个微信已经绑过号：无需走绑定，直接把会话存下来当注册完成返回
+            lm.refresh_token = wx_rt or ''
+            lm.save_credentials(token, wx_sid, lm.meddy_id or '', refresh_token=wx_rt)
+            lm.record_check('valid')
+            app.logger.info(f'[wx_prepare] {phone} 微信已绑号，直接下发会话 sid={wx_sid[:12]}…')
+            return jsonify({'success': True, 'data': {
+                'already_bound': True, 'sid': wx_sid, 'token': token,
+                'meddy_id': lm.meddy_id or '', 'refresh_token': wx_rt or ''}, 'message': '微信已绑号'})
+        if not openid:
+            return jsonify({'success': False, 'message': 'login/wx 未返回 openid（该微信可能已绑号但无会话）'}), 400
+
+        # 阶段1b：sms/send 发码（tel 加密），与微信登录同一个 token/d
+        ok, msg = mcd_api.send_verification_code(phone, token, proxies=proxies, d=d)
+        if not ok:
+            app.logger.error(f'[wx_prepare] {phone} sms/send 失败: {msg}')
+            return jsonify({'success': False, 'message': '发码失败: ' + str(msg)[:150]}), 400
+
+        # 暂存 openid/token/d 供 wx_bind 阶段用（15 分钟 TTL，覆盖等短信时长）
+        st_key = CREDENTIALS_KEY_TMPL.format(merchant_id=merchant_id) + ':wxbind:' + phone
+        try:
+            _cap_redis.hset(st_key, mapping={
+                'openid': openid, 'token': token, 'd': d,
+                'province': province or '', 'city': city or '',
+            })
+            _cap_redis.expire(st_key, 900)
+        except Exception as e:
+            app.logger.error(f'[wx_prepare] {phone} 暂存 wxbind 状态失败: {e}')
+            return jsonify({'success': False, 'message': '暂存授权状态失败'}), 500
+
+        app.logger.info(f'[wx_prepare] {phone} OK openid={openid[:20]}… d={"有" if d else "无"}')
+        return jsonify({'success': True, 'data': {'openid': openid[:24] + '…', 'd': 'yes' if d else 'no'},
+                        'message': '微信授权成功，验证码已发送'})
+    except Exception as e:
+        app.logger.error(f'[wx_prepare] {phone} 异常: {e}')
+        return jsonify({'success': False, 'message': '微信授权异常: ' + str(e)[:150]}), 500
+
+
+@app.route('/api/login/wx_bind', methods=['POST'])
+def login_wx_bind():
+    """微信授权绑定-阶段2：用验证码 + 暂存的 openid 调 login/bind，落凭证。
+
+    入参：phone, verify_code, city, province, merchant_id
+    返回：success, data{sid, token, meddy_id, refresh_token}, message
+    """
+    data = request.json or {}
+    phone = data.get('phone')
+    verify_code = str(data.get('verify_code') or '').strip()
+    city = data.get('city')
+    province, merchant_id, proxy_source = _biz_params(data)
+
+    if not phone or not verify_code:
+        return jsonify({'success': False, 'message': '缺少 phone 或 verify_code'}), 400
+
+    st_key = CREDENTIALS_KEY_TMPL.format(merchant_id=merchant_id) + ':wxbind:' + phone
+    try:
+        st = _cap_redis.hgetall(st_key) or {}
+    except Exception as e:
+        return jsonify({'success': False, 'message': '读取授权状态失败: ' + str(e)[:100]}), 500
+    openid, token, d = st.get('openid', ''), st.get('token', ''), st.get('d', '')
+    if not openid or not token:
+        return jsonify({'success': False, 'message': '授权状态不存在或已过期（15分钟），请重新发码'}), 400
+
+    try:
+        lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+        lm.load_credentials()
+        lm.apply_location(province, city)
+        proxies = lm._get_proxy_dict()
+
+        ok, sid, meddy_id, rt, new_user, msg = mcd_api.bind_phone(
+            phone, verify_code, openid, token, proxies=proxies, d=d)
+        if not ok:
+            app.logger.error(f'[wx_bind] {phone} 绑定失败: {msg}')
+            lm.record_check('invalid')
+            return jsonify({'success': False, 'message': '绑定失败: ' + str(msg)[:150]}), 400
+        if not sid:
+            return jsonify({'success': False, 'message': '绑定成功但无 SID'}), 400
+
+        # 落凭证（复用 LoginManager 原子写，保留 d/province/city）
+        lm.token = token
+        lm.d = d
+        lm.refresh_token = rt or ''
+        lm.save_credentials(token, sid, meddy_id, refresh_token=rt)
+        lm.record_check('valid')
+        unfreeze_login(phone)
+        _cap_redis.delete(_status_key(phone))
+        _cap_redis.delete(st_key)   # 绑定完成，清暂存
+        app.logger.info(f'[wx_bind] {phone} OK meddy={meddy_id} newUser={new_user} sid={sid[:12]}…')
+        return jsonify({'success': True, 'data': {
+            'sid': sid, 'token': token, 'meddy_id': meddy_id,
+            'refresh_token': rt or '', 'new_user': new_user, 'openid': openid},
+            'message': '微信绑定注册成功'})
+    except Exception as e:
+        app.logger.error(f'[wx_bind] {phone} 异常: {e}')
+        return jsonify({'success': False, 'message': '绑定异常: ' + str(e)[:150]}), 500
+
+
 @app.route('/api/login/captcha_status', methods=['GET'])
 def login_captcha_status():
     """查询验证码(滑块)登录处理状态：queued/sending/code_sent/failed/none"""

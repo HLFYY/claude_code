@@ -67,6 +67,9 @@ API2_BASE = 'https://api2.mcd.cn'
 BIZ_MAP = {
     '/bff/passport/verifyCode/sms/send': ('500', '1011'),
     '/bff/passport/login/mobile': ('500', '1004'),
+    # 微信授权绑定（2026-12-06 抓包实测）：wx=500/1005、bind=500/1010
+    '/bff/passport/login/wx': ('500', '1005'),
+    '/bff/passport/login/bind': ('500', '1010'),
     '/bff/passport/login/session/refresh': ('500', '1020'),
     '/bff/passport/login/refresh': ('500', '1020'),
     '/bff/store/cities': ('100', '1002'),
@@ -578,7 +581,7 @@ def login_session_refresh(token, sid, refresh_token=None, d='', proxies=None):
     return make_request('POST', url, headers, data=body_str, proxies=proxies)
 
 
-def send_verification_code(phone, token, proxies=None):
+def send_verification_code(phone, token, proxies=None, d=''):
     """
     步骤 2: 发送验证码
 
@@ -586,6 +589,7 @@ def send_verification_code(phone, token, proxies=None):
         phone: 手机号 (明文)
         token: 设备 Token
         proxies: 代理字典 {'http': '...', 'https': '...'}
+        d: 数美设备指纹（可选，2026-12-06 微信绑定场景要带；非签名头）
 
     Returns:
         (success, message)
@@ -603,7 +607,7 @@ def send_verification_code(phone, token, proxies=None):
 
     # 构建请求头（POST 请求到 API2；biz 由 BIZ_MAP 按 path 自动对齐真机 = 500/1011）
     path = '/bff/passport/verifyCode/sms/send'
-    headers = build_headers(token, sid='', body=body_str, method='POST', path=path)
+    headers = build_headers(token, sid='', body=body_str, method='POST', path=path, d=d)
     headers['Host'] = 'api2.mcd.cn'
 
     # 发送请求
@@ -664,6 +668,86 @@ def login(phone, verify_code, token, proxies=None):
         return True, sid, meddy_id, refresh_token, "登录成功"
     else:
         return False, '', '', '', message
+
+
+def login_wx(wx_code, token, proxies=None, d=''):
+    """微信授权登录（2026-12-06）：wxCode 换 openid，未绑号时 tpaInfo 回 openid、sid/rt 为 null。
+
+    Args:
+        wx_code: 微信移动应用一次性授权码（10分钟有效）
+        token: deviceInfoId（设备 ID）
+        proxies: 代理字典
+        d: 数美设备指纹（可选，非签名头）
+
+    Returns:
+        (success, openid, sid, refresh_token, message)
+        - 未绑号：success=True, openid 有值, sid/rt 空 → 走 bind_phone
+        - 已绑号：success=True, openid 空, sid/rt 有值 → 直接登录完成
+    """
+    body_data = {
+        "deviceInfoId": token,
+        "wxCode": wx_code,
+        "secondPhoneFlag": False,
+    }
+    body_str = json.dumps(body_data, separators=(',', ':'))
+    path = '/bff/passport/login/wx'
+    # biz 由 BIZ_MAP 对齐真机 500/1005；d 不进签名
+    headers = build_headers(token, sid='', body=body_str, method='POST', path=path, d=d)
+    headers['Host'] = 'api2.mcd.cn'
+    url = f'{API2_BASE}{path}'
+    success, data, message = make_request('POST', url, headers, data=body_str, proxies=proxies)
+    if not success:
+        return False, '', '', '', message
+    data = data or {}
+    openid = ''
+    for tpa in (data.get('tpaInfo') or []):
+        if isinstance(tpa, dict) and (tpa.get('extendId') or tpa.get('id')):
+            openid = str(tpa.get('extendId') or tpa.get('id'))
+            break
+    sid = str(data.get('sid') or '')
+    refresh_token = str(data.get('refreshToken') or data.get('refresh_token') or '')
+    return True, openid, sid, refresh_token, message
+
+
+def bind_phone(phone, verify_code, openid, token, proxies=None, d=''):
+    """微信绑定手机号（2026-12-06）：与 login/mobile 同构，多 tpaId=openid、citicRegister=false。
+
+    Args:
+        phone: 手机号明文
+        verify_code: 短信验证码明文（6位）
+        openid: login_wx 拿到的 tpaInfo.extendId
+        token: deviceInfoId（与 login_wx 同一个）
+        proxies: 代理字典
+        d: 数美设备指纹（可选）
+
+    Returns:
+        (success, sid, meddy_id, refresh_token, new_user, message)
+    """
+    encrypted_phone = aes_encrypt(phone, AES_KEY)
+    encrypted_code = aes_encrypt(verify_code, AES_KEY)
+    body_data = {
+        "citicRegister": False,
+        "code": encrypted_code,
+        "deviceInfoId": token,
+        "regionCode": "86",
+        "tel": encrypted_phone,
+        "tpaId": openid,
+        "secondPhoneFlag": False,
+    }
+    body_str = json.dumps(body_data, separators=(',', ':'))
+    path = '/bff/passport/login/bind'
+    headers = build_headers(token, sid='', body=body_str, method='POST', path=path, d=d)
+    headers['Host'] = 'api2.mcd.cn'
+    url = f'{API2_BASE}{path}'
+    success, data, message = make_request('POST', url, headers, data=body_str, proxies=proxies)
+    if not success:
+        return False, '', '', '', False, message
+    data = data or {}
+    sid = str(data.get('sid') or '')
+    meddy_id = str(data.get('meddyId') or '')
+    refresh_token = str(data.get('refreshToken') or data.get('refresh_token') or '')
+    new_user = bool(data.get('newUser'))
+    return True, sid, meddy_id, refresh_token, new_user, message
 
 
 # ========== 店铺相关 API ==========
