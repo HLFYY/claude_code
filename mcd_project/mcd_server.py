@@ -756,6 +756,13 @@ def login_wx_bind():
     openid, token, d = st.get('openid', ''), st.get('token', ''), st.get('d', '')
     if not openid or not token:
         return jsonify({'success': False, 'message': '授权状态不存在或已过期（15分钟），请重新发码'}), 400
+    # 2026-12-06 老板定：发码（login/wx + sms/send）带 d，绑定这一步不带 d。
+    # 依据 12-01 21:00 真机抓包 flows_replaced：不带 d 时 login/bind 同样 200 成功，
+    # 且 d 不在 HMAC 签名头里（build_headers 空则不带）。
+    # 注意：bind 不带 d 只是本次请求的事，凭证里仍保留发码时那只 d（账号设备指纹）。
+    # 想回退：调用方传 bind_with_d=true 即可，不用改代码。
+    bind_d = d if bool(data.get('bind_with_d', False)) else ''
+    app.logger.info(f'[wx_bind] {phone} d={"(bind带)" if bind_d else "(bind不带，发码带)"}')
 
     try:
         lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
@@ -764,7 +771,7 @@ def login_wx_bind():
         proxies = lm._get_proxy_dict()
 
         ok, sid, meddy_id, rt, new_user, msg = mcd_api.bind_phone(
-            phone, verify_code, openid, token, proxies=proxies, d=d)
+            phone, verify_code, openid, token, proxies=proxies, d=bind_d)
         if not ok:
             app.logger.error(f'[wx_bind] {phone} 绑定失败: {msg}')
             lm.record_check('invalid')
