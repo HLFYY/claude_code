@@ -131,6 +131,11 @@ def _biz_params(src):
 # 配置
 CREDENTIALS_FILE = 'data/credentials.json'
 
+# 微信 openid 复用（2026-12-06 老板定）：一次取码（0.3 积分）换来的 openid，
+# 可以给多个手机号发码/绑定；上限 N 个号后强制换码，避免微信维度风控。
+WX_OPENID_KEY = 'mkt:wxopenid:{openid}'
+WX_OPENID_REUSE_MAX = 3
+
 # ========== 验证码(滑块)登录队列/冻结 ==========
 _cap_redis = make_redis()  # 带超时/重试/keepalive
 
@@ -632,6 +637,64 @@ def login_verify():
         app.logger.error(f"[login_verify] ❌ 登录失败: phone={phone}, 原因: {message}")
         return jsonify({'success': False, 'message': message}), 400
 
+def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source):
+    """复用同一个微信 openid 给另一个手机号发码（2026-12-06）。
+
+    背景：一次取码花 0.3 积分，换来的 openid 是「这个微信」的身份，与手机号无关。
+    号 A 绑定失败（如 801003 号已被别人绑定）时，换号 B 不必重新取码，
+    直接用同一个 openid 发码即可，省一次取码费。上限 WX_OPENID_REUSE_MAX 个号。
+
+    复用状态存在 Redis mkt:wxopenid:{openid}（token/d/used），首次 wx_prepare 写入。
+    """
+    if not phone:
+        return jsonify({'success': False, 'message': '缺少 phone'}), 400
+    okey = WX_OPENID_KEY.format(openid=openid)
+    try:
+        st_open = _cap_redis.hgetall(okey) or {}
+    except Exception as e:
+        return jsonify({'success': False, 'message': '读取复用状态失败: ' + str(e)[:100]}), 500
+    token, d = st_open.get('token', ''), st_open.get('d', '')
+    used = int(st_open.get('used') or 0)
+    if not token:
+        return jsonify({'success': False,
+                        'message': 'OPENID_REUSE_INVALID:复用状态已失效（15分钟），请重新取码'}), 400
+    if used >= WX_OPENID_REUSE_MAX:
+        return jsonify({'success': False,
+                        'message': 'OPENID_REUSE_INVALID:该微信已尝试 %d 个号（上限 %d），请重新取码'
+                                   % (used, WX_OPENID_REUSE_MAX)}), 400
+    try:
+        from mcd_api import set_active_d
+        lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+        lm.load_credentials()
+        lm.apply_location(province, city)
+        lm.d, lm.token = d, token
+        if d:
+            try:
+                set_active_d(d)
+            except Exception:
+                pass
+        proxies = lm._get_proxy_dict()
+        ok, msg = mcd_api.send_verification_code(phone, token, proxies=proxies, d=d)
+        if not ok:
+            app.logger.error(f'[wx_prepare] {phone} 复用发码失败: {msg}')
+            return jsonify({'success': False, 'message': '发码失败: ' + str(msg)[:150]}), 400
+        st_key = CREDENTIALS_KEY_TMPL.format(merchant_id=merchant_id) + ':wxbind:' + phone
+        _cap_redis.hset(st_key, mapping={
+            'openid': openid, 'token': token, 'd': d,
+            'province': province or '', 'city': city or ''})
+        _cap_redis.expire(st_key, 900)
+        _cap_redis.hincrby(okey, 'used', 1)
+        _cap_redis.expire(okey, 900)
+        app.logger.info(f'[wx_prepare] {phone} 复用 openid used={used + 1} OK d={"有" if d else "无"}')
+        return jsonify({'success': True, 'data': {
+            'openid': openid[:24] + '…', 'openid_full': openid,
+            'd': 'yes' if d else 'no', 'reused': True},
+            'message': '复用微信授权，验证码已发送'})
+    except Exception as e:
+        app.logger.error(f'[wx_prepare] {phone} 复用异常: {e}')
+        return jsonify({'success': False, 'message': '复用发码异常: ' + str(e)[:150]}), 500
+
+
 @app.route('/api/login/wx_prepare', methods=['POST'])
 def login_wx_prepare():
     """微信授权绑定-阶段1：wxCode → openid + 发短信。
@@ -652,10 +715,13 @@ def login_wx_prepare():
     city = data.get('city')
     province, merchant_id, proxy_source = _biz_params(data)
 
-    app.logger.info(f'[wx_prepare] phone={phone} with_d={with_d} city={city} province={province} merchant={merchant_id}')
+    reuse_openid = str(data.get('openid') or '').strip()
+    app.logger.info(f'[wx_prepare] phone={phone} with_d={with_d} reuse={"yes" if reuse_openid else "no"} city={city} province={province} merchant={merchant_id}')
+    # 复用同一 openid 换号发码（不重新取码，省 0.3 积分/次）；状态在 wxopenid:{openid}
+    if reuse_openid:
+        return _wx_prepare_reuse(phone, reuse_openid, city, province, merchant_id, proxy_source)
     if not phone or not wx_code:
         return jsonify({'success': False, 'message': '缺少 phone 或 wx_code'}), 400
-
     try:
         from mcd_api import generate_token, set_active_d
         lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
@@ -724,9 +790,19 @@ def login_wx_prepare():
             app.logger.error(f'[wx_prepare] {phone} 暂存 wxbind 状态失败: {e}')
             return jsonify({'success': False, 'message': '暂存授权状态失败'}), 500
 
+        # 记下 openid 状态，供换号时复用（2026-12-06）：一次取码可服务最多 3 个号
+        try:
+            _cap_redis.hset(WX_OPENID_KEY.format(openid=openid), mapping={
+                'token': token, 'd': d, 'province': province or '', 'city': city or '', 'used': 1})
+            _cap_redis.expire(WX_OPENID_KEY.format(openid=openid), 900)
+        except Exception as e:
+            app.logger.error(f'[wx_prepare] {phone} 暂存 openid 状态失败: {e}')
+
         app.logger.info(f'[wx_prepare] {phone} OK openid={openid[:20]}… d={"有" if d else "无"}')
-        return jsonify({'success': True, 'data': {'openid': openid[:24] + '…', 'd': 'yes' if d else 'no'},
-                        'message': '微信授权成功，验证码已发送'})
+        return jsonify({'success': True, 'data': {
+            'openid': openid[:24] + '…', 'openid_full': openid,
+            'd': 'yes' if d else 'no', 'reused': False},
+            'message': '微信授权成功，验证码已发送'})
     except Exception as e:
         app.logger.error(f'[wx_prepare] {phone} 异常: {e}')
         return jsonify({'success': False, 'message': '微信授权异常: ' + str(e)[:150]}), 500
