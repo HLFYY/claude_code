@@ -135,6 +135,9 @@ CREDENTIALS_FILE = 'data/credentials.json'
 # 可以给多个手机号发码/绑定；上限 N 个号后强制换码，避免微信维度风控。
 WX_OPENID_KEY = 'mkt:wxopenid:{openid}'
 WX_OPENID_REUSE_MAX = 3
+# 复用状态有效期（2026-12-07 老板定：20 分钟）：接码平台号池差，经常十几分钟才放一个号，
+# 原来 15 分钟不够用，两次取号间隔一超就失效、白花一次取码费。
+WX_OPENID_REUSE_TTL = int(os.getenv('WX_OPENID_REUSE_TTL', '1200'))
 
 # ========== 验证码(滑块)登录队列/冻结 ==========
 _cap_redis = make_redis()  # 带超时/重试/keepalive
@@ -657,7 +660,7 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source):
     used = int(st_open.get('used') or 0)
     if not token:
         return jsonify({'success': False,
-                        'message': 'OPENID_REUSE_INVALID:复用状态已失效（15分钟），请重新取码'}), 400
+                        'message': 'OPENID_REUSE_INVALID:复用状态已失效（20分钟），请重新取码'}), 400
     if used >= WX_OPENID_REUSE_MAX:
         return jsonify({'success': False,
                         'message': 'OPENID_REUSE_INVALID:该微信已尝试 %d 个号（上限 %d），请重新取码'
@@ -684,7 +687,7 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source):
             'province': province or '', 'city': city or ''})
         _cap_redis.expire(st_key, 900)
         _cap_redis.hincrby(okey, 'used', 1)
-        _cap_redis.expire(okey, 900)
+        _cap_redis.expire(okey, WX_OPENID_REUSE_TTL)
         app.logger.info(f'[wx_prepare] {phone} 复用 openid used={used + 1} OK d={"有" if d else "无"}')
         return jsonify({'success': True, 'data': {
             'openid': openid[:24] + '…', 'openid_full': openid,
@@ -805,7 +808,7 @@ def login_wx_prepare():
         try:
             _cap_redis.hset(WX_OPENID_KEY.format(openid=openid), mapping={
                 'token': token, 'd': d, 'province': province or '', 'city': city or '', 'used': 1})
-            _cap_redis.expire(WX_OPENID_KEY.format(openid=openid), 900)
+            _cap_redis.expire(WX_OPENID_KEY.format(openid=openid), WX_OPENID_REUSE_TTL)
         except Exception as e:
             app.logger.error(f'[wx_prepare] {phone} 暂存 openid 状态失败: {e}')
 
