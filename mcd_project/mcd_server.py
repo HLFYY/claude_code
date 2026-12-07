@@ -667,7 +667,7 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source):
         lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
         lm.load_credentials()
         lm.apply_location(province, city)
-        lm.d, lm.token = d, token
+        lm.d, lm.token = '', token   # 微信链路只临时用 d 发码，凭证不留 d
         if d:
             try:
                 set_active_d(d)
@@ -728,28 +728,38 @@ def login_wx_prepare():
         lm.load_credentials()
         lm.apply_location(province, city)
 
-        # 设备指纹 D 策略：custom_d（指定）> with_d（照逐个号换设备）> 不带（抓包实证也能过）
+        # 设备指纹 D 策略：custom_d（指定）> with_d（逐个号从池领一套，只用于本次发码）> 不带
+        # 2026-12-07 老板定：微信注册的号在「凭证 / 账号池」里都不留 d，
+        # 所以这里领到的 d 只临时用于 login/wx + sms/send，**不调 ensure_device/_persist_device**。
         d = ''
         token = ''
         if custom_d:
             if len(custom_d) < 60:
                 return jsonify({'success': False, 'message': '指定 D 值格式不对（长度 < 60）'}), 400
             d = custom_d
-            token = generate_token()
-            lm.d, lm.token = d, token
             try:
                 set_active_d(d)
             except Exception:
                 pass
-            lm._persist_device(d, '')
         elif with_d:
-            lm.ensure_device(force_new=True)   # 从 D 池领一个干净新设备（每个号换）
-            d = lm.d or ''
-            token = lm.token or generate_token()
-        else:
-            token = generate_token()           # 不带 D：随机 deviceInfoId，统一用一个
-            lm.token = token
-            lm.d = ''
+            try:
+                from device_pool_redis import claim as _claim_device
+                _dev = _claim_device(phone)
+            except Exception as _e:
+                app.logger.error(f'[wx_prepare] {phone} 领设备失败，本次不带 d: {_e}')
+                _dev = None
+            if _dev:
+                d = str(_dev.get('d') or '')
+                token = str(_dev.get('token') or '')
+                if d:
+                    try:
+                        set_active_d(d)
+                    except Exception:
+                        pass
+        if not token:
+            token = generate_token()
+        lm.token = token
+        lm.d = ''   # 微信链路不在凭证里留 d（发码用请求头 d 即可）
         if not token:
             return jsonify({'success': False, 'message': '无法生成 deviceInfoId'}), 500
 
@@ -763,6 +773,7 @@ def login_wx_prepare():
         if wx_sid:
             # 这个微信已经绑过号：无需走绑定，直接把会话存下来当注册完成返回
             lm.refresh_token = wx_rt or ''
+            lm.d = ''   # 微信注册号凭证里不留 d
             lm.save_credentials(token, wx_sid, lm.meddy_id or '', refresh_token=wx_rt)
             lm.record_check('valid')
             app.logger.info(f'[wx_prepare] {phone} 微信已绑号，直接下发会话 sid={wx_sid[:12]}…')
@@ -857,7 +868,7 @@ def login_wx_bind():
 
         # 落凭证（复用 LoginManager 原子写，保留 d/province/city）
         lm.token = token
-        lm.d = d
+        lm.d = ''   # 微信注册号凭证里不留 d（2026-12-07 老板定）
         lm.refresh_token = rt or ''
         lm.save_credentials(token, sid, meddy_id, refresh_token=rt)
         lm.record_check('valid')
