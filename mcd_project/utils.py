@@ -235,6 +235,10 @@ def select_proxy_route(route: Dict, province: Optional[str], city: Optional[str]
         return overrides[province], 'override:province', ''
 
     region_map = default.get('map') or {}
+    # 无地域表（四叶天/自定义这类「全国混拨」平台，2026-12-08）：全国默认直接生效，
+    # 否则这类配置会被兜底顶掉、等于没配。
+    if not region_map and default.get('url'):
+        return default, 'default', ''
     if full_key and region_map.get(full_key):
         return _route_entry_from_map(default, region_map[full_key]), 'default:city', ''
     if province and region_map.get(province):
