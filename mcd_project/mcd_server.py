@@ -736,6 +736,7 @@ def login_wx_prepare():
         # 所以这里领到的 d 只临时用于 login/wx + sms/send，**不调 ensure_device/_persist_device**。
         d = ''
         token = ''
+        dev_id = ''   # 池里领到的设备 id：发码结束后要记账（成功=已用，707053=dead）
         if custom_d:
             if len(custom_d) < 60:
                 return jsonify({'success': False, 'message': '指定 D 值格式不对（长度 < 60）'}), 400
@@ -752,6 +753,7 @@ def login_wx_prepare():
                 app.logger.error(f'[wx_prepare] {phone} 领设备失败，本次不带 d: {_e}')
                 _dev = None
             if _dev:
+                dev_id = str(_dev.get('id') or '')
                 d = str(_dev.get('d') or '')
                 token = str(_dev.get('token') or '')
                 if d:
@@ -788,6 +790,13 @@ def login_wx_prepare():
 
         # 阶段1b：sms/send 发码（tel 加密），与微信登录同一个 token/d
         ok, msg = mcd_api.send_verification_code(phone, token, proxies=proxies, d=d)
+        if dev_id:
+            # 发码结果落账（2026-12-13）：成功=assigned（已用），失败=dead 不回池、写库
+            try:
+                from device_pool_redis import finish as _finish_device
+                _finish_device(dev_id, bool(ok), '' if ok else str(msg)[:120])
+            except Exception as _e:
+                app.logger.error(f'[wx_prepare] {phone} 设备记账失败: {_e}')
         if not ok:
             app.logger.error(f'[wx_prepare] {phone} sms/send 失败: {msg}')
             return jsonify({'success': False, 'message': '发码失败: ' + str(msg)[:150]}), 400
@@ -1466,6 +1475,8 @@ def _inject_proxy_headers(response):
 
     X-Proxy-Used: 43.226.63.205:11074   —— 出口代理 ip:port（不含账号密码）
     X-Proxy-City: 北京                  —— 代理所属城市
+    X-Proxy-Exit: 183.15.45.36          —— 真实出口 IP（目标站看到的；与 Used 不同时才出）
+    X-Proxy-Exit-City: 佛山             —— 出口 IP 的归属城市（同 UTF-8 桥接）
 
     注意：城市是中文，HTTP 头按 UTF-8 字节直出（curl/浏览器直接可读）。
       Python requests 取到的会是 latin-1 解码后的乱码，需还原：
@@ -1486,6 +1497,16 @@ def _inject_proxy_headers(response):
     if city:
         # utf-8 → latin-1 桥接：写入的是 UTF-8 原始字节，绕开 Werkzeug 的 latin-1 限制
         response.headers['X-Proxy-City'] = city.encode('utf-8').decode('latin-1')
+
+    # X-Proxy-Exit: 真实出口 IP（目标站看到的那个）。X-Proxy-Used 是代理地址，
+    # 星宇这类"网关+隧道"渠道两者不同（网关固定南京 218.93.x），排查以出口为准。
+    exit_ip = (meta.get('exit') or '').strip()
+    if exit_ip:
+        response.headers['X-Proxy-Exit'] = exit_ip
+        # 出口 IP 的归属城市（后台解析好才有；客户端日志用它标"实际从哪出"）
+        exit_city = (meta.get('exit_city') or '').strip()
+        if exit_city:
+            response.headers['X-Proxy-Exit-City'] = exit_city.encode('utf-8').decode('latin-1')
 
     return response
 

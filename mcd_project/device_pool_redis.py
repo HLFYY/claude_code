@@ -224,3 +224,36 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
+
+# ===== 领用记账（2026-12-13）=====
+# 之前领用只做 LPOP：设备被 707053 用废后状态还停在 assigned，数据库更是完全没同步，
+# 后台看到的永远是“满池空闲”。这里补一层账：成功 → assigned（已用），失败 → dead。
+_MYSQL = dict(host='127.0.0.1', port=3306, user='root',
+              password='f0564bf2fbc2202d', database='account', charset='utf8mb4')
+
+
+def _db_sync(dev, status):
+    try:
+        import pymysql
+        conn = pymysql.connect(**_MYSQL, autocommit=True)
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                'UPDATE device_d_pools SET status=%s, account=%s, '
+                'assigned_at=COALESCE(assigned_at, NOW()) WHERE d=%s',
+                (status, dev.get('account') or '', dev.get('d') or ''))
+    except Exception as e:
+        print('[pool] 写库失败 %s: %s' % (str(dev.get('id'))[:12], e), flush=True)
+
+
+def finish(did, ok, reason=''):
+    """领用后的记账：ok=True → assigned（已用）；False → dead（707053 等，不回池）"""
+    rc = r()
+    dev = _get_device(did)
+    if not dev:
+        return
+    dev['status'] = 'assigned' if ok else 'dead'
+    dev['finished_at'] = int(time.time())
+    if reason:
+        dev['reason'] = str(reason)[:200]
+    rc.hset(C['info_key'], did, json.dumps(dev, ensure_ascii=False))
+    _db_sync(dev, dev['status'])
