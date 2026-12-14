@@ -188,8 +188,8 @@ DEVICE_POOL_CONFIG = {
     'info_key': 'mcd:device:info',                  # Hash: field=设备id, value=该设备全部参数JSON(单 key,避免 key 膨胀)
     'account_key': 'mcd:device:account:{account}',  # List: 账号领用过的设备 id(一账号可多设备)
     'index_key': 'mcd:device:index',                # Set: 已有 smid(生成时查重,避免重复设备)
-    'min_free': 2,                                 # 最小空闲设备数,低于则补足
-    'build_batch_cap': 1,                          # 单轮补池上限(防一次造太多/触发风控)
+    'min_free': 20,                                 # 最小空闲设备数,低于则补足
+    'build_batch_cap': 6,                          # 单轮补池上限(防一次造太多/触发风控)
     'check_interval': 15 * 60,                      # 巡检补池间隔(秒)
     'build_mode': 'local',                          # 'frida'=真机frida造 / 'local'=本地纯HTTP造(mcd_shumei_d+注册接口,不要真机)
 }
@@ -381,6 +381,18 @@ PROXY_SOURCES_DEFAULT = {
         'params': {'akey': '5996ef446b274762', 'host': 's205.zdtps.com:8080',
                    'inst_id': '202610200944475892', 'path': '/GetIP/'},
     },
+    # 讯客代理(星空代理 xkdaili.com，2026-12-09 接入)：apikey+sign 订单级鉴权（sign 不绑参数），
+    # area 用国标【省级】码(440000=广东)，调用方出口 IP 自动加白（无需加白接口）。
+    # 线上正常走平台后台写入的 Redis 配置，这里只作 Redis 不可用时的兜底。
+    'xkdaili': {
+        'v': 1, 'type': 'xkdaili', 'name': '讯客代理',
+        'extract_url': 'http://api2.xkdaili.com/tools/XApi.ashx',
+        'apikey': 'XK5B8ABD2D5129EEF256',
+        'sign': '31b087ca5dc41afdee85cb22ff2e3444',
+        'format': 'txt', 'split': '2',
+        'params': {'apikey': 'XK5B8ABD2D5129EEF256', 'sign': '31b087ca5dc41afdee85cb22ff2e3444',
+                   'host': 'api2.xkdaili.com', 'path': '/tools/XApi.ashx'},
+    },
     # 神龙短效: 原逻辑(city->国标area码, sign 通用)。沿用上面 SHENLONG_* 常量。
     'shenlong': {
         'type': 'shenlong',
@@ -407,4 +419,4 @@ ZDTPS_LEGACY_INSTANCES = [
 #   - 115.29.237.124  = 平台服务器（阿里云 connorguo.top）
 #   - 192.144.156.74  = 过滑块的 captcha 机器
 # 注意：只做「加」，任何情况下都不会删这两个 IP。
-GLOBAL_FIXED_IPS = ['115.29.237.124', '192.144.156.74', '103.107.191.173']  # 末位=173指纹农场出口，造D必须能连我们的代理
+GLOBAL_FIXED_IPS = ['115.29.237.124', '192.144.156.74', '103.107.191.173', '43.143.80.174']  # 常驻出口，只加不删
