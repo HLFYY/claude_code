@@ -477,7 +477,17 @@ class LoginManager:
             self.last_proxy_meta = None
             return
         ip_port = proxy_url_to_ip_port(proxy_dict.get('https') or proxy_dict.get('http') or '')
-        self.last_proxy_meta = {'proxy': ip_port, 'city': city or ''} if ip_port else None
+        if not ip_port:
+            self.last_proxy_meta = None
+            return
+        # 真实出口(星宇 json 提取时缓存的 real_ip)；未知就空，客户端按"网关≠出口"处理
+        # exit_city：出口 IP 的归属地（后台线程解析，未就绪为空，客户端日志能带上就带）
+        from utils import get_proxy_exit, get_proxy_exit_city
+        _exit = get_proxy_exit(ip_port)
+        self.last_proxy_meta = {'proxy': ip_port, 'city': city or '',
+                                'exit': _exit,
+                                # resolve=True：出口是从 Redis 复用别的 worker 的结果时，本进程兜一次解析
+                                'exit_city': get_proxy_exit_city(_exit, resolve=True) if _exit else ''}
 
     def _static_proxy_dict(self, binding: Dict) -> Dict[str, str]:
         """由绑定信息构建静态代理 requests 字典；代理不存在返回 {}。"""
@@ -498,8 +508,14 @@ class LoginManager:
             proxy_url = f"{proxy['protocol']}://{proxy['host']}:{proxy['port']}"
 
         # 城市取代理记录里的（代理池入库时按出口 IP 反查），缺失才退化为账号生效城市
+        from utils import get_proxy_exit, get_proxy_exit_city
+        _exit = proxy.get('exit') or get_proxy_exit(f"{proxy['host']}:{proxy['port']}")
         self.last_proxy_meta = {'proxy': f"{proxy['host']}:{proxy['port']}",
-                                'city': proxy.get('city') or self.city or ''}
+                                'city': proxy.get('city') or self.city or '',
+                                'exit': _exit or '',
+                                # 与短效路径对齐（2026-12-13）：静态代理也要带出口城市，
+                                # 否则一旦切回静态模式，日志又会是「出口 x.x.x.x@-」
+                                'exit_city': get_proxy_exit_city(_exit, resolve=True) if _exit else ''}
         return {'http': proxy_url, 'https': proxy_url}
 
     def _get_proxy_dict(self) -> Dict[str, str]:
