@@ -29,8 +29,9 @@ import os
 
 import requests
 
-# 173 指纹农场（与 dpool_worker 同一台；可用环境变量覆盖，便于换机器）
-FARM_URL = os.getenv('MCD_DFARM_URL', 'http://103.107.191.173:2025/ishumei')
+# 173 指纹农场（2026-12-14 换新接口：/gen，端口 8088，proxy 要带 http://）
+# 老接口 http://103.107.191.173:2025/ishumei?proxy=ip:port 已停用。
+FARM_URL = os.getenv('MCD_DFARM_URL', 'http://103.107.191.173:8088/gen')
 # 单次请求超时：农场上游要现开代理隧道，比直连慢，给足 20s
 FARM_TIMEOUT = float(os.getenv('MCD_DFARM_TIMEOUT', '20'))
 # 两次重试之间的间隔（给对家喘息，也避免瞬时限频）
@@ -71,33 +72,92 @@ def fetch_d_via_proxy(proxy_ip_port, retries=3, timeout=None, interval=None):
     tries = max(1, int(retries or 1))
 
     last_err = ''
-    # 手工拼 query：requests 的 params 会把冒号编码成 %3A（proxy=218.93.131.207%3A18241），
-    # 农场那边是照用户给定的原文做字符串切分的，宁可给原样 ip:port（冒号在 query 里合法）。
     sep = '&' if '?' in FARM_URL else '?'
-    url = '%s%sproxy=%s' % (FARM_URL, sep, target)
+    # 手工拼 query（不走 requests params：会把 :// 编码，农场按原文切分）
+    url = '%s%scount=1&proxy=%s' % (FARM_URL, sep, _norm_proxy(target))
     for i in range(1, tries + 1):
         try:
             r = requests.get(url, timeout=timeout)
             r.raise_for_status()
             j = r.json() or {}
-            did = str(((j.get('detail') or {}).get('deviceId')) or '').strip()
-            if not did:
-                last_err = '农场未返回 deviceId: %s' % str(j)[:160]
-                _log('第 %d/%d 次失败：%s' % (i, tries, last_err))
-            else:
-                d = did if (did.startswith('B') and len(did) >= 89) else 'B' + did
-                return {
-                    'd': d,
-                    'device_id': did,
-                    'ip': str(j.get('ip') or ''),
-                    'request_id': str(j.get('requestId') or ''),
-                }
+            out = _parse_gen(j)
+            if out:
+                out['ip'] = str(j.get('ip') or '')
+                return out
+            last_err = '农场未返回 d: %s' % str(j)[:160]
+            _log('第 %d/%d 次失败：%s' % (i, tries, last_err))
         except Exception as e:
             last_err = '%s: %s' % (type(e).__name__, str(e)[:120])
             _log('第 %d/%d 次失败（proxy=%s）：%s' % (i, tries, target, last_err))
         if i < tries:
             time.sleep(interval)
     raise RuntimeError('农场申请 D 失败（已试 %d 次，proxy=%s）：%s' % (tries, target, last_err))
+
+
+def _norm_proxy(p):
+    """代理统一成带 scheme 的 http://ip:port（新农场要求带 http://）。"""
+    p = str(p or '').strip()
+    if not p:
+        return ''
+    if '://' not in p:
+        p = 'http://' + p
+    return p
+
+
+def _parse_gen(j):
+    """解析 2026-12 新农场返回：
+    {"ok":true,"items":[{"ok":true,"code":1100,"d":"B...","deviceId":"...","a24":"..."}],...}
+    """
+    items = (j or {}).get('items') or []
+    if not items:
+        return None
+    it = items[0] or {}
+    if it.get('ok') is False or (it.get('code') not in (None, 1100)):
+        return None
+    d = str(it.get('d') or '').strip()
+    did = str(it.get('deviceId') or '').strip()
+    if not d and did:
+        d = did if (did.startswith('B') and len(did) >= 89) else 'B' + did
+    if not d:
+        return None
+    return {
+        'd': d,
+        'device_id': did or d[1:],
+        'code': it.get('code'),
+        'request_id': str(it.get('requestId') or ''),
+    }
+
+
+def fetch_d(proxy_url, retries=1, timeout=None):
+    """按新农场接口现造一个 d：GET /gen?count=1&proxy=http://ip:port。
+
+    2026-12-14 实测：新造的 d 不需要放 60 秒老化，造完立刻发码即可
+    （同一号同一条 d，南京出口 0 秒连过两次；失败的都是出口/号本身的问题）。
+
+    Returns: {'d', 'device_id', 'code', 'request_id'}
+    Raises: ValueError(代理为空) / RuntimeError(重试后仍失败)
+    """
+    target = _norm_proxy(proxy_url)
+    # 2026-12-14：允许「不带代理」造 d（老板要验证 707053 是不是 d 出生地造成的）：
+    # proxy 为空就不拼 proxy 参数，农场用自己出口造。
+    timeout = FARM_TIMEOUT if timeout is None else timeout
+    sep = '&' if '?' in FARM_URL else '?'
+    url = ('%s%scount=1&proxy=%s' % (FARM_URL, sep, target)) if target else ('%s%scount=1' % (FARM_URL, sep))
+    last_err = ''
+    for i in range(1, max(1, int(retries or 1)) + 1):
+        try:
+            r = requests.get(url, timeout=timeout)
+            r.raise_for_status()
+            out = _parse_gen(r.json() or {})
+            if out:
+                out['proxy'] = target   # 空表示「不带代理造」
+                return out
+            last_err = '农场没有返回可用 d: %s' % r.text[:160]
+        except Exception as e:
+            last_err = '%s: %s' % (type(e).__name__, str(e)[:120])
+        if i < max(1, int(retries or 1)):
+            time.sleep(FARM_RETRY_INTERVAL)
+    raise RuntimeError('农场造 D 失败（proxy=%s）：%s' % (target, last_err))
 
 
 def fetch_d_for_login(lm, attempts=3, timeout=15):
@@ -137,12 +197,10 @@ def fetch_d_for_login(lm, attempts=3, timeout=15):
             continue
         try:
             # retries=1：外层已按轮次换代理重试，这里不再同一代理重试
-            dev = fetch_d_via_proxy(hp, retries=1, timeout=timeout)
+            dev = fetch_d(url, retries=1, timeout=timeout)
         except Exception as e:
             last = str(e)
             continue
-        if not url.startswith('http'):
-            url = 'http://' + url
-        return dev, url
+        return dev, _norm_proxy(url)
     raise RuntimeError(last or 'D 值过代理失败')
 

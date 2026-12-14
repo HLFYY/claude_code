@@ -197,6 +197,9 @@ class LoginManager:
         # 之前完全没有保存，登录只返回一次，丢了就永久拿不回来。
         self.refresh_token: str = ''
         self.vip_status: str = ''
+        # 本轮注册钉住的代理（2026-12-14）：造 d / 发码 / 绑定 / 假启动用同一条出口。
+        # 有值就优先用（探活通过才算），失效或没有才按省市自取 —— 老调用不受影响。
+        self.proxy_url: str = ''
 
         # 凭证文件路径
         if credentials_file is None:
@@ -364,6 +367,14 @@ class LoginManager:
         last = None
         same = 0
         px = None
+        # 2026-12-14：本轮注册钉住的代理优先（就是造 d 的那条），探活通过直接复用；
+        # 失效才清掉、按省市自取 —— 没有钉代理的老调用行为完全不变。
+        if self.proxy_url and not force_new:
+            _pin = {'http': self.proxy_url, 'https': self.proxy_url}
+            if (not probe) or self._probe_proxy(_pin):
+                return _pin
+            log_info('钉住的代理已失效，改按省市自取')
+            self.proxy_url = ''
         for i in range(max(1, attempts)):
             px = self._get_login_proxy_raw(is_send_code, force_new or i > 0)
             if not px or not probe or not getattr(config, 'PROXY_PROBE_ENABLED', True):
@@ -786,6 +797,8 @@ class LoginManager:
             vip_st_keep = self.vip_status or _old_row.get('vip_status', '') or ''
             # source 也要保留：券号（source=coupon）靠它判断要不要从设备池领设备
             src_keep = self.cred_source or _old_row.get('source', '') or ''
+            px_keep = self.proxy_url or _old_row.get('proxy_url', '') or ''
+            self.proxy_url = px_keep
             # token/sid/meddy 传入 None/空 = "不改,保留原值"(禁止把已登录凭证的 token/sid 清空)
             token = token if token else _old_row.get('token')
             sid = sid if sid else _old_row.get('sid')
@@ -814,6 +827,7 @@ class LoginManager:
                 'vip_time': vip_at_keep,
                 'vip_status': vip_st_keep,
                 'source': src_keep,
+                'proxy_url': px_keep,
                 'saved_at': datetime.now().isoformat()
             }
             try:
@@ -845,6 +859,8 @@ class LoginManager:
             chk_st_keep = self.check_status or _old_row.get('check_status', '') or ''
             vip_at_keep = self.vip_time or _old_row.get('vip_time', '') or ''
             vip_st_keep = self.vip_status or _old_row.get('vip_status', '') or ''
+            px_keep = self.proxy_url or _old_row.get('proxy_url', '') or ''
+            self.proxy_url = px_keep
             # token/sid/meddy 传入 None/空 = "不改,保留原值"(禁止把已登录凭证的 token/sid 清空)
             token = token if token else _old_row.get('token')
             sid = sid if sid else _old_row.get('sid')
@@ -869,6 +885,7 @@ class LoginManager:
                 'check_status': chk_st_keep,
                 'vip_time': vip_at_keep,
                 'vip_status': vip_st_keep,
+                'proxy_url': px_keep,
                 'saved_at': datetime.now().isoformat()
             }
 
@@ -953,6 +970,7 @@ class LoginManager:
                 self.check_status = cred.get('check_status', '') or ''
                 self.vip_time = cred.get('vip_time', '') or ''
                 self.vip_status = cred.get('vip_status', '') or ''
+                self.proxy_url = cred.get('proxy_url', '') or ''
                 set_active_d(self.d)  # 设为当前请求使用的 d
                 set_active_tid(self.tid)
                 set_active_meddy(meddy_id)   # 真机 80/80 带账号级 meddyid
@@ -997,6 +1015,7 @@ class LoginManager:
                 self.check_status = cred.get('check_status', '') or ''
                 self.vip_time = cred.get('vip_time', '') or ''
                 self.vip_status = cred.get('vip_status', '') or ''
+                self.proxy_url = cred.get('proxy_url', '') or ''
                 set_active_d(self.d)  # 设为当前请求使用的 d
                 set_active_tid(self.tid)
                 set_active_meddy(meddy_id)   # 真机 80/80 带账号级 meddyid
