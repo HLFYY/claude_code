@@ -203,7 +203,15 @@ def make_request(method, url, headers, params=None, data=None, proxies=None, tim
 
         if result.get('success'):
             data = result.get('data', {})
-            return True, data, result.get('message', '请求成功')
+            msg = str(result.get('message') or '').strip()
+            if not msg:
+                # 麦当劳很多接口不回 message：以前一律落「请求成功」，订单日志看不出是哪一步
+                try:
+                    ep = url.split('?')[0].rstrip('/').rsplit('/', 1)[-1]
+                except Exception:
+                    ep = ''
+                msg = f'请求成功（{ep}）' if ep else '请求成功'
+            return True, data, msg
         else:
             # 失败时默认仍返回空 data（旧行为不变）；keep_data=True 的调用点保留原始 data
             payload = (result.get('data') or {}) if keep_data else {}
