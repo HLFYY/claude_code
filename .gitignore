@@ -54,3 +54,7 @@ mcd/tools/mitm/cap_*/
 
 # ---- stock：已拆为独立仓库 git@github.com:HLFYY/stock.git（2026-11-10），这里整体忽略 ----
 stock/
+
+# ---- mcd_project 手工备份（改代码时留的 .bak/.orig，本地保留，不入库）----
+mcd_project/*.bak*
+mcd_project/*.orig
