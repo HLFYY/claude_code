@@ -71,10 +71,19 @@ class ProxyPool:
         if not proxy_id:
             proxy_id = f"proxy_{int(time.time() * 1000)}"
 
-        # 查询城市信息
+        # 查询城市信息：优先按【真实出口 IP】判定。
+        # 星宇这类渠道给的 host 是接入网关（固定南京 218.93.x），直接查 host 会把广东代理标成南京。
+        exit_ip = ''
         if not city:
-            log_info(f"正在查询 IP {host} 的城市信息...")
-            city = query_ip_city(host)
+            _proxy_url = (f"{protocol}://{username}:{password}@{host}:{port}"
+                          if username and password else f"{protocol}://{host}:{port}")
+            try:
+                from utils import probe_exit_ip
+                exit_ip = probe_exit_ip(_proxy_url)
+            except Exception:
+                exit_ip = ''
+            log_info(f"正在查询代理出口 {exit_ip or host} 的城市信息...")
+            city = query_ip_city(exit_ip or host)
             if not city:
                 city = "未知"
                 log_info(f"⚠️  无法查询到城市信息，使用默认值: 未知")
@@ -88,6 +97,7 @@ class ProxyPool:
             'password': password,
             'protocol': protocol,
             'city': city,
+            'exit': exit_ip,
             'status': PROXY_POOL_CONFIG['status']['active'],
             'bound_accounts': 0,
             'success_count': 0,
@@ -615,8 +625,16 @@ class ProxyPool:
             log_info(f"\n检查代理: {proxy_id} ({host})")
             log_info(f"  当前城市: {old_city}")
 
-            # 查询真实城市
-            new_city = query_ip_city(host)
+            # 城市按【真实出口】判定（host 可能是网关，如星宇固定南京段）
+            _proxy_url = (f"{proxy.get('protocol') or 'http'}://{proxy.get('username')}:{proxy.get('password')}@{host}:{proxy.get('port')}"
+                          if proxy.get('username') and proxy.get('password')
+                          else f"{proxy.get('protocol') or 'http'}://{host}:{proxy.get('port')}")
+            try:
+                from utils import probe_exit_ip
+                exit_ip = probe_exit_ip(_proxy_url)
+            except Exception:
+                exit_ip = ''
+            new_city = query_ip_city(exit_ip or host)
 
             if not new_city:
                 log_info(f"  ⚠️  查询失败，跳过")

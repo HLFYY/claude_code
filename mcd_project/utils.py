@@ -64,6 +64,143 @@ _IP_QUERY_SITES = [
 _IPV4_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
 
 
+# ==================== 代理【真实出口】缓存（2026-12-10） ====================
+# 星宇（xingyuip.com）的提取接口回两层 IP：
+#   proxy_ip = 接入网关（固定南京 218.93.x，与地域无关）→ 用它当代理地址
+#   real_ip  = 真实出口（目标站点看到的就是它，与请求省份一致）
+# 之前日志/订单只记 proxy_ip，排查时会把"网关在南京"误读成"出口在南京"。
+# 这里缓存 ip:port -> real_ip（300 秒，够一个短效会话用），供 X-Proxy-Exit 回传。
+_PROXY_EXIT_CACHE: Dict[str, tuple] = {}
+_PROXY_EXIT_TTL = 300
+_PROXY_EXIT_KEY = 'mkt:proxy:exit'     # Redis 兜底：gunicorn 多 worker，只有提代理那个进程知道 real_ip
+
+
+def remember_proxy_exit(ip_port: str, exit_ip: str) -> None:
+    """记一条 ip:port -> 真实出口 IP（星宇 json 提取时顺带拿到的 real_ip）。"""
+    ip_port = (ip_port or '').strip()
+    exit_ip = (exit_ip or '').strip()
+    if not ip_port or not exit_ip or exit_ip == ip_port.split(':')[0]:
+        return
+    if len(_PROXY_EXIT_CACHE) > 2000:      # 简单防膨胀
+        _PROXY_EXIT_CACHE.clear()
+    _PROXY_EXIT_CACHE[ip_port] = (exit_ip, time.time() + _PROXY_EXIT_TTL)
+    if exit_ip not in _EXIT_CITY_CACHE:     # 出口城市：该进程首次见到这个出口才解析一次
+        _resolve_exit_city(exit_ip)
+    try:                                    # 其它 worker 也要能看到
+        r = _get_redis()
+        pipe = r.pipeline()
+        pipe.hset(_PROXY_EXIT_KEY, ip_port, exit_ip)
+        pipe.expire(_PROXY_EXIT_KEY, 900)
+        pipe.execute()
+    except Exception:
+        pass
+
+
+def get_proxy_exit(ip_port: str) -> str:
+    """查 ip:port 的真实出口；缓存/Redis 都没有就返回 ''（不在这里做在线探测，避免每单多一次请求）。"""
+    ip_port = (ip_port or '').strip()
+    if not ip_port:
+        return ''
+    hit = _PROXY_EXIT_CACHE.get(ip_port)
+    if hit and hit[1] >= time.time():
+        return hit[0]
+    try:
+        v = _get_redis().hget(_PROXY_EXIT_KEY, ip_port)
+        if v:
+            if isinstance(v, bytes):
+                v = v.decode('utf-8', 'ignore')
+            return v.strip()
+    except Exception:
+        pass
+    return ''
+
+
+# 出口 IP 的归属城市（2026-12-13 加）：网关和出口不在一个城市，只有出口 IP 的归属地才是
+# 目标站眼里的"这单从哪来"。
+#
+# 2026-12-13 二次调整（用户定）：改成**提取代理时同步解析**。gunicorn 是 10 个独立进程，
+# 后台线程解出来的城市只有"提代理那个 worker"知道，同一单的下一跳落到别的 worker 就没有。
+# 同步代价只落在"补池那一次提取"（每个池 160 秒才提一次，多 0.2~0.5 秒），换来这一单
+# 每个响应都带城市；解析失败就空着，绝不影响下单。
+_EXIT_CITY_CACHE: Dict[str, tuple] = {}
+_EXIT_CITY_TTL = 1800
+
+
+def _resolve_exit_city(exit_ip: str) -> None:
+    """解析出口 IP 城市（提取代理时同步调一次，总上限 ~3 秒）。
+
+    两个源依次兜底：ip-api 命中率高但个别 IP 会超时/查不到（12-13 线上 39.155.x 就是空），
+    再补一次 ipinfo。任何异常都吞掉——这只是给日志加个城市名，绝不能影响下单。"""
+    city = ''
+    try:
+        resp = requests.get('http://ip-api.com/json/%s?lang=zh-CN&fields=status,city,regionName'
+                            % exit_ip, timeout=2.0)
+        data = resp.json() if resp.status_code == 200 else {}
+        _city = (data.get('city') or '').strip()
+        _region = (data.get('regionName') or '').strip()
+        # 直辖市的 city 常是「西城区」这种区县名，取 regionName（北京市→北京）更像人话
+        if _city.endswith(('区', '县')) and _region:
+            city = _region.rstrip('市')
+        else:
+            city = _city or _region
+    except Exception:
+        city = ''
+    if not city:
+        try:
+            resp = requests.get('https://ipinfo.io/%s/json' % exit_ip, timeout=1.0)
+            data = resp.json() if resp.status_code == 200 else {}
+            city = (data.get('city') or '').strip()
+        except Exception:
+            city = ''
+    if city:
+        _EXIT_CITY_CACHE[exit_ip] = (city, time.time() + _EXIT_CITY_TTL)
+        log_info('🌐 出口 IP 归属解析 %s -> %s' % (exit_ip, city))
+    else:
+        # 查不到也缓存 5 分钟（2026-12-13）：ip-api 2s + ipinfo 1s 都失败时不缓存，
+        # 会让每个请求都白等最多 3 秒；这类 IP 往往两个源都查不到，短时间重试意义不大。
+        _EXIT_CITY_CACHE[exit_ip] = ('', time.time() + 300)
+
+
+def get_proxy_exit_city(exit_ip: str, resolve: bool = False) -> str:
+    """查出口 IP 的城市。
+
+    resolve=False：只读进程缓存（未解析好返回 ''）；
+    resolve=True ：缓存没有就当场解析一次——出口是从 Redis 里读到别的 worker 提取的结果时，
+    本进程还没解析过，这里兜一下，保证这次响应就带城市（代价只在首次遇到该出口）。
+    """
+    exit_ip = (exit_ip or '').strip()
+    if not exit_ip:
+        return ''
+    hit = _EXIT_CITY_CACHE.get(exit_ip)
+    if hit and hit[1] >= time.time():
+        return hit[0]
+    if resolve:
+        _resolve_exit_city(exit_ip)
+        hit = _EXIT_CITY_CACHE.get(exit_ip)
+        if hit and hit[1] >= time.time():
+            return hit[0]
+    return ''
+
+
+def probe_exit_ip(proxy_url: str, timeout: int = 8) -> str:
+    """经代理访问 echo 站，拿【目标站点会看到的出口 IP】。失败返回 ''。
+
+    用于静态代理入库/巡检时判定城市：网关 IP 的归属地不等于出口归属地。
+    """
+    if not proxy_url:
+        return ''
+    proxies = {'http': proxy_url, 'https': proxy_url}
+    for url in ('http://icanhazip.com', 'http://ifconfig.me/ip', 'http://ipinfo.io/ip'):
+        try:
+            r = requests.get(url, proxies=proxies, timeout=timeout)
+            m = _IPV4_RE.search(r.text or '')
+            if m:
+                return m.group(0)
+        except Exception:
+            continue
+    return ''
+
+
 def get_egress_ip(timeout: int = 6, want_all: bool = False):
     """
     查当前网络【出口公网 IP】(直连,不走代理)。
@@ -199,18 +336,35 @@ def load_proxy_source(source: Optional[str] = None, merchant_id: Optional[str] =
 
 PROXY_ROUTE_FIELD = 'route'
 
+# 路由表进程内缓存（2026-12-13 加）：开了市级代理后路由表到 83KB，一笔订单要取 7~8 次代理。
+# 实测 94 到公网 Redis 的单次命令 RTT ~60ms：所以**不能**每次调用都去问 Redis
+# （连 hstrlen 这种只回长度的检查也要一次往返，等于白缓存），这里纯进程内 TTL。
+# 60 秒意味着：后台改了配置，最多 1 分钟后对所有新订单生效（后台有同样口径的提示）；
+# 正常下单在一单之内只读 1 次。路由表只在保存配置时才变，1 分钟的新鲜度足够。
+_ROUTE_CACHE: Dict[str, tuple] = {}
+_ROUTE_CACHE_TTL = 60.0
+
 
 def load_proxy_route(merchant_id: Optional[str] = None) -> Optional[Dict]:
-    """读 v2 路由表。老版平台/Redis 缺失时返回 None（调用方回退老逻辑）。"""
+    """读 v2 路由表（进程内缓存 5 秒）。老版平台/Redis 缺失时返回 None（调用方回退老逻辑）。"""
     key = _proxy_cfg_key(merchant_id)
+    now = time.time()
+    hit = _ROUTE_CACHE.get(key)
+    if hit is not None and hit[1] > now:
+        return hit[0]
     try:
         raw = _get_redis().hget(key, PROXY_ROUTE_FIELD)
         if not raw:
+            _ROUTE_CACHE.pop(key, None)
             return None
         if isinstance(raw, bytes):
             raw = raw.decode('utf-8', 'ignore')
         route = json.loads(raw)
-        return route if isinstance(route, dict) and route.get('v') == 2 else None
+        if not (isinstance(route, dict) and route.get('v') == 2):
+            _ROUTE_CACHE.pop(key, None)
+            return None
+        _ROUTE_CACHE[key] = (route, now + _ROUTE_CACHE_TTL)
+        return route
     except Exception as e:
         log_info(f'⚠️  读 v2 代理路由表失败 {key}: {e}(回退老逻辑)')
         return None
@@ -240,7 +394,9 @@ def select_proxy_route(route: Dict, province: Optional[str], city: Optional[str]
     if not region_map and default.get('url'):
         return default, 'default', ''
     if full_key and region_map.get(full_key):
-        return _route_entry_from_map(default, region_map[full_key]), 'default:city', ''
+        # 没传城市时 full_key 就是省，不能标成 city（池 key / 日志都会错，也影响无货回退判断）
+        hit_level = 'default:city' if city else 'default:province'
+        return _route_entry_from_map(default, region_map[full_key]), hit_level, ''
     if province and region_map.get(province):
         return _route_entry_from_map(default, region_map[province]), 'default:province', ''
 
@@ -329,8 +485,8 @@ def _parse_route_proxy_response(text: str, fmt: str = 'txt') -> List[str]:
         """递归找 ip/port 节点。返回规范化线路列表。"""
         out = []
         if isinstance(node, dict):
-            ip = node.get('ip')
-            port = node.get('port')
+            ip = node.get('ip') or node.get('proxy_ip')
+            port = node.get('port') or node.get('proxy_port')
             if ip and port:
                 host = f'{str(ip).strip()}:{str(port).strip()}'
                 user = node.get('username') or node.get('user') or ''
@@ -338,6 +494,9 @@ def _parse_route_proxy_response(text: str, fmt: str = 'txt') -> List[str]:
                 p = _normalize_proxy_line(f'{host}:{user}:{password}' if user and password else host)
                 if p:
                     out.append(p)
+                    # 星宇 json 带真实出口：网关(218.93.x/南京) ≠ 出口，缓存供回传排查
+                    if node.get('real_ip'):
+                        remember_proxy_exit(_as_ip_port(p), str(node.get('real_ip')).strip())
             for v in node.values():
                 if isinstance(v, (dict, list)):
                     out.extend(collect(v))
@@ -363,6 +522,12 @@ def _parse_route_proxy_response(text: str, fmt: str = 'txt') -> List[str]:
             if code is not None and str(code) not in ('0', '200', '10001', '1'):
                 msg = data.get('msg') or data.get('message') or ''
                 log_info(f'❌ 代理提取接口返回失败 code={code} msg={msg}')
+                return []
+            # 讯客(2026-12-09)：成功 status=100，失败 {"status":202,"info":"秘钥验证失败！"}
+            st = data.get('status')
+            if code is None and st not in (None, '', '0', '1', '100', '200'):
+                msg = data.get('info') or data.get('msg') or ''
+                log_info(f'❌ 代理提取接口返回失败 status={st} info={msg}')
                 return []
         return collect(data)
 
@@ -407,6 +572,18 @@ def _apply_region_params(url, province, city):
         return url
 
 
+def _force_format(url: str, fmt: str) -> str:
+    """把 URL 查询串里的 format 改成指定格式（星宇 json 才有 real_ip）。"""
+    from urllib.parse import urlparse, urlencode, urlunparse
+    try:
+        parts = urlparse(url)
+        params = {k: v[0] for k, v in parse_qs(parts.query).items()}
+        params['format'] = fmt
+        return urlunparse(parts._replace(query=urlencode(params)))
+    except Exception:
+        return url
+
+
 def _extract_by_final_url(entry, count=1, timeout=12,
                           province=None, city=None):
     # v2 直通：GET 路由表里那条【最终 URL】，解析线路。
@@ -418,6 +595,11 @@ def _extract_by_final_url(entry, count=1, timeout=12,
         return []
     url = _apply_region_params(url, province or '', city or '')
     fmt = (entry.get('format') or 'auto').strip().lower()
+    # 星宇：txt 只回 "ip:port"（接入网关），拿不到 real_ip；改请求 json 才能顺带记录真实出口。
+    # 同一次提取只是换输出格式，不额外扣费；解析失败会自动回落文本解析。
+    if 'xingyuip' in url.lower():
+        fmt = 'json'
+        url = _force_format(url, 'json')
     try:
         r = requests.get(url, proxies={'http': None, 'https': None}, timeout=timeout)
         text = r.text or ''
@@ -531,6 +713,90 @@ def _zdtps_extract(cfg: Dict, province: Optional[str] = None, city: Optional[str
             log_info(f'✓ 站大爷提取成功 adr={adr or "不限"} count={count} -> {len(ips)} 个')
             return ips
         log_info(f'⚠️  站大爷 adr={adr or "不限"} 无结果,放宽地区重试')
+    return []
+
+
+# ---- 讯客代理（星空代理 xkdaili.com，2026-12-09 接入）----
+# 提取：GET /tools/XApi.ashx?apikey=&qty=&format=txt&split=2&sign=&area=440000
+#   - sign 是订单级密钥，不绑参数（改 qty / 加 area 都不用重算）
+#   - format=txt（默认，行分隔由 split 决定）| json（{"status":100,"data":[{ip,port,prov,city}]}）
+#   - area 用国标 6 位省级码（440000=广东）；失败体 {"status":202,"info":"秘钥验证失败！"}
+#   - 加白：调用方出口 IP 自动加白，94 这边不需要额外加白
+def _xkdaili_params(cfg: Dict) -> Dict:
+    """把 Redis/config 里的讯客配置规整成 {extract_url, apikey, sign, defaults}。
+
+    兼容两种 schema：
+      ① 平台写入的 {extract_url, apikey, sign, area, qty, format, split}（新）
+      ② 直接存整条 url 的老写法（从 url 的 query 里抠参数）
+    """
+    url = (cfg.get('url') or cfg.get('extract_url') or '').strip()
+    q = {}
+    if url:
+        try:
+            from urllib.parse import urlparse, parse_qs
+            sp = urlparse(url)
+            q = {k: v[0] for k, v in parse_qs(sp.query).items()}
+            base = f'{sp.scheme}://{sp.netloc}{sp.path}'
+        except Exception:
+            base = url
+    else:
+        base = ''
+    if not base:
+        host = cfg.get('host') or 'api2.xkdaili.com'
+        path = cfg.get('path') or '/tools/XApi.ashx'
+        base = f'http://{host}{path}'
+    apikey = str(cfg.get('apikey') or q.get('apikey') or '').strip()
+    sign = str(cfg.get('sign') or q.get('sign') or '').strip()
+    defaults = {
+        'format': str(cfg.get('format') or q.get('format') or 'txt').strip().lower(),
+        'split': str(cfg.get('split') or q.get('split') or '2').strip(),
+    }
+    area = str(cfg.get('area') or q.get('area') or '').strip()
+    if area:
+        defaults['area'] = area
+    return {'extract_url': base, 'apikey': apikey, 'sign': sign, 'defaults': defaults}
+
+
+def _xkdaili_extract(cfg: Dict, province: Optional[str] = None, city: Optional[str] = None,
+                     count: int = 1, timeout: int = 12) -> List[str]:
+    """讯客提 count 个。area 用【省级】国标码；省级失败则放宽不限地区再试一次。"""
+    conn = _xkdaili_params(cfg)
+    if not (conn['apikey'] and conn['sign'] and conn['extract_url']):
+        log_info(f'❌ 讯客配置缺失(apikey/sign/url): {conn}')
+        return []
+    params = {'apikey': conn['apikey'], 'sign': conn['sign'], 'qty': max(1, count)}
+    params.update(conn['defaults'])
+    # 地域：省级国标码（讯客官方只公示省级码；市级统一落省，避免 500）
+    area = config.REGION_CODE.get((province or '').strip()) or conn['defaults'].get('area')
+    areas: List[Optional[str]] = [area, None] if area else [None]
+    for a in areas:
+        p = dict(params)
+        if a:
+            p['area'] = a
+        else:
+            p.pop('area', None)
+        try:
+            r = requests.get(conn['extract_url'], params=p,
+                             proxies={'http': None, 'https': None}, timeout=timeout)
+            text = r.text or ''
+        except Exception as e:
+            log_info(f'❌ 讯客提取异常 area={a or "不限"}: {str(e)[:60]}')
+            continue
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict) and str(data.get('status')) not in ('100',) and data.get('info'):
+                log_info(f'❌ 讯客提取失败 area={a or "不限"} status={data.get("status")} info={data.get("info")}')
+                # 秘钥/超频这类明确业务失败不再放宽重试
+                if str(data.get('status')) in ('202', '203', '204', '205', '406', '207', '436', '432'):
+                    return []
+                continue
+        except Exception:
+            pass
+        ips = _parse_route_proxy_response(text, params.get('format') or 'txt')
+        if ips:
+            log_info(f'✓ 讯客提取成功 area={a or "不限"} qty={count} -> {len(ips)} 个')
+            return ips
+        log_info(f'⚠️  讯客 area={a or "不限"} 无结果,放宽重试')
     return []
 
 
@@ -727,6 +993,8 @@ def _extract_for_source(src_cfg: Dict, province: Optional[str], city: Optional[s
     if t == 'shenlong':
         area_city = nearest_supported_city(city) if city else random.choice(list(config.SHENLONG_SUPPORTED))
         return _extract_batch(area_city, count)   # 神龙 key 轮换批量重试(key/sign 取自 config.SHENLONG_KEYS)
+    if t == 'xkdaili':
+        return _xkdaili_extract(src_cfg, province=province, city=city, count=count)
     log_info(f'❌ 不支持的代理源类型 type={t}')
     return []
 
@@ -1100,11 +1368,17 @@ def get_short_proxy(
         if entry:
             # source 按平台隔离，池/黑名单/统计都跟着走；loc 带上命中层级避免不同链接串池
             source = f'route:{entry.get("provider") or "default"}'
-            src_cfg = {'type': 'route', 'route_entry': entry, 'route_level': level}
+            _dflt = route.get('default') or {}
+            src_cfg = {'type': 'route', 'route_entry': entry, 'route_level': level,
+                       # 城市没货时是否自动改用省级（后台开关，默认开；老路由表没有该字段也按开）
+                       'city_fallback': _dflt.get('province_fallback', True)}
     if src_cfg is None:
         src_cfg = load_proxy_source(source, merchant_id)
         if not src_cfg:
             return None
+
+    # 命中层级（仅 v2 路由有；老逻辑为空，下面「城市无货回退省级」只对路由生效）
+    level = (src_cfg or {}).get('route_level') or ''
 
     cfg = config.SHORT_PROXY_CONFIG
     # 过期时间(默认 config 180),实际池 TTL = 过期时间 - 20
@@ -1207,6 +1481,18 @@ def get_short_proxy(
             except Exception as e:
                 log_info(f'自愈加白名单异常: {e}')
         if not ips:
+            # 城市级命中但没有货（星宇对无 IP 的城市返回 data=[]，code 仍是 0）：
+            # 不能让这一单就这么挂掉——退回省级链接再取一次（省级池是另一个 key，互不影响）。
+            if city and level in ('override:city', 'default:city') and src_cfg.get('city_fallback', True):
+                log_info(f'⚠️  {city} 无可用代理（提取返回空），回退省级重试一次 '
+                         f'source={source} merchant={merchant_id}')
+                back = get_short_proxy(
+                    None, province=province, source=source, merchant_id=merchant_id,
+                    count=count, force_new=force_new, as_dict=as_dict,
+                    ttl=ttl, expire=expire)
+                if back:
+                    log_info(f'✅ 已回退省级拿到代理 city={city} -> {_as_ip_port(back if isinstance(back, str) else (back.get("http") or ""))}')
+                    return back
             log_info(f'❌ 提取短效代理失败 source={source} loc={area_city}')
             return None
         # 上游可能把刚判死的端口又发回来 → 入池前再滤一遍（全坏就照原样用，别把可用性彻底掐死）

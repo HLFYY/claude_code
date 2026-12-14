@@ -827,8 +827,8 @@ def login_wx_prepare():
         # 所以这里领到的 d 只临时用于 login/wx + sms/send，**不调 ensure_device/_persist_device**。
         d = ''
         token = ''
-        dev_id = ''
-        pinned_proxy = ''
+        dev_id = ''        # 农场现造时带回来的 deviceId（只作流水/排查用，不进设备池）
+        pinned_proxy = ''  # 本次钉住的出口代理（造 d / 发码 / 绑定 / 假启动同一条）
         if custom_d:
             # 兼容老任务：手填 D 仍然直接用（不再有新入口）
             if len(custom_d) < 60:
@@ -928,6 +928,8 @@ def login_wx_prepare():
 
         # 阶段1b：sms/send 发码（tel 加密），与微信登录同一个 token/d
         ok, msg = mcd_api.send_verification_code(phone, token, proxies=proxies, d=d)
+        # 2026-12-14：设备池已废弃，这里不再回写 mcd:device:*（dev_id 是农场 deviceId，
+        # 不在池里）；D 流水由 worker 注册成功后调平台 /client/dpool/record 记账。
         if not ok:
             app.logger.error(f'[wx_prepare] {phone} sms/send 失败: {msg}')
             # 失败也把 openid / 本次出口带回去：worker 换 d + 换代理重试时直接复用 openid
@@ -1637,6 +1639,8 @@ def _inject_proxy_headers(response):
 
     X-Proxy-Used: 43.226.63.205:11074   —— 出口代理 ip:port（不含账号密码）
     X-Proxy-City: 北京                  —— 代理所属城市
+    X-Proxy-Exit: 183.15.45.36          —— 真实出口 IP（目标站看到的；与 Used 不同时才出）
+    X-Proxy-Exit-City: 佛山             —— 出口 IP 的归属城市（同 UTF-8 桥接）
 
     注意：城市是中文，HTTP 头按 UTF-8 字节直出（curl/浏览器直接可读）。
       Python requests 取到的会是 latin-1 解码后的乱码，需还原：
@@ -1657,6 +1661,16 @@ def _inject_proxy_headers(response):
     if city:
         # utf-8 → latin-1 桥接：写入的是 UTF-8 原始字节，绕开 Werkzeug 的 latin-1 限制
         response.headers['X-Proxy-City'] = city.encode('utf-8').decode('latin-1')
+
+    # X-Proxy-Exit: 真实出口 IP（目标站看到的那个）。X-Proxy-Used 是代理地址，
+    # 星宇这类"网关+隧道"渠道两者不同（网关固定南京 218.93.x），排查以出口为准。
+    exit_ip = (meta.get('exit') or '').strip()
+    if exit_ip:
+        response.headers['X-Proxy-Exit'] = exit_ip
+        # 出口 IP 的归属城市（后台解析好才有；客户端日志用它标"实际从哪出"）
+        exit_city = (meta.get('exit_city') or '').strip()
+        if exit_city:
+            response.headers['X-Proxy-Exit-City'] = exit_city.encode('utf-8').decode('latin-1')
 
     return response
 
