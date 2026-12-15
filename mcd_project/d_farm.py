@@ -204,3 +204,55 @@ def fetch_d_for_login(lm, attempts=3, timeout=15):
         return dev, _norm_proxy(url)
     raise RuntimeError(last or 'D 值过代理失败')
 
+
+
+def fetch_d_many(proxy_url, count=5, retries=2, timeout=None):
+    """一次向农场要 count 条 d（2026-12-15 补池用）。
+
+    农场支持 count 参数，返回 items[]。老板要求单次别超过 5 条、避免被限流，
+    所以调用方传 5，这里不做内部拆分。
+
+    Returns: [{'d','device_id','code','request_id'}, ...]（可能少于 count，全都失败返回 []）
+    """
+    import time
+
+    target = _norm_proxy(proxy_url)
+    timeout = FARM_TIMEOUT if timeout is None else timeout
+    sep = '&' if '?' in FARM_URL else '?'
+    url = ('%s%scount=%d&proxy=%s' % (FARM_URL, sep, int(count), target)) if target \
+        else ('%s%scount=%d' % (FARM_URL, sep, int(count)))
+    last_err = ''
+    for i in range(1, max(1, int(retries or 1)) + 1):
+        try:
+            r = requests.get(url, timeout=timeout)
+            r.raise_for_status()
+            j = r.json() or {}
+            out = _parse_gen_multi(j)
+            if out:
+                return out
+            last_err = '农场没有返回可用 d: %s' % str(j)[:160]
+        except Exception as e:
+            last_err = '%s: %s' % (type(e).__name__, str(e)[:120])
+        if i < max(1, int(retries or 1)):
+            time.sleep(FARM_RETRY_INTERVAL)
+    _log('批量造 d 失败（proxy=%s, count=%s）：%s' % (target, count, last_err))
+    return []
+
+
+def _parse_gen_multi(j):
+    """解析 items[]，逐条过滤掉失败的（ok=false / code!=1100 / 没有 d）。"""
+    items = (j or {}).get('items') or []
+    out = []
+    for it in items:
+        it = it or {}
+        if it.get('ok') is False or (it.get('code') not in (None, 1100)):
+            continue
+        d = str(it.get('d') or '').strip()
+        did = str(it.get('deviceId') or '').strip()
+        if not d and did:
+            d = did if (did.startswith('B') and len(did) >= 89) else 'B' + did
+        if not d:
+            continue
+        out.append({'d': d, 'device_id': did or d[1:], 'code': it.get('code'),
+                    'request_id': str(it.get('requestId') or '')})
+    return out

@@ -464,6 +464,11 @@ def login_send_code():
     # custom_d（2026-12-01 注册任务「指定 D 值」）：用户手填一个 d，注册单号时直接用它。
     # 优先级最高：不领设备池、不现场造、不 pin 代理。用户自己保证 d 已放够老化时间。
     custom_d = str(data.get('custom_d') or '').strip()
+    # pool_d（2026-12-15）：worker 从后台 D 池领来的熟 D（出生 ≥90 秒），服务端直接用它，
+    # 不再现造、不领旧设备池。语义等同 custom_d（给了 d 就不生成），只是来源不同。
+    pool_d = str(data.get('pool_d') or '').strip()
+    if pool_d:
+        custom_d = pool_d
     city = data.get('city')  # 新增：获取城市参数
     province, merchant_id, proxy_source = _biz_params(data)  # 省份/商户ID/代理源
 
@@ -804,6 +809,10 @@ def login_wx_prepare():
     wx_code = str(data.get('wx_code') or '').strip()
     with_d = bool(data.get('with_d', False))
     custom_d = str(data.get('custom_d') or '').strip()
+    # pool_d（2026-12-15）：池里领来的熟 D，优先级与 custom_d 相同（见 send_code 注释）
+    _pool_d = str(data.get('pool_d') or '').strip()
+    if _pool_d:
+        custom_d = _pool_d
     city = data.get('city')
     province, merchant_id, proxy_source = _biz_params(data)
 
