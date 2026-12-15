@@ -135,8 +135,8 @@ def _biz_params(src):
 # 配置
 CREDENTIALS_FILE = 'data/credentials.json'
 
-# 微信 openid 复用（2026-12-06 老板定）：一次取码（0.3 积分）换来的 openid，
-# 可以给多个手机号发码/绑定；上限 N 个号后强制换码，避免微信维度风控。
+# 授权身份 复用（2026-12-06 老板定）：一次取码（0.3 积分）换来的 openid，
+# 可以给多个手机号发码/绑定；上限 N 个号后强制换码，避免授权维度风控。
 WX_OPENID_KEY = 'mkt:wxopenid:{openid}'
 WX_OPENID_REUSE_MAX = 3
 # 复用状态有效期（2026-12-07 老板定：20 分钟）：接码平台号池差，经常十几分钟才放一个号，
@@ -682,9 +682,9 @@ def login_verify():
 
 def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
                       retry_n=0, avoid_proxy=''):
-    """复用同一个微信 openid 给另一个手机号发码（2026-12-06）。
+    """复用同一个授权身份 给另一个手机号发码（2026-12-06）。
 
-    背景：一次取码花 0.3 积分，换来的 openid 是「这个微信」的身份，与手机号无关。
+    背景：一次取码花 0.3 积分，换来的 openid 是「这个授权」的身份，与手机号无关。
     号 A 绑定失败（如 801003 号已被别人绑定）时，换号 B 不必重新取码，
     直接用同一个 openid 发码即可，省一次取码费。上限 WX_OPENID_REUSE_MAX 个号。
 
@@ -704,14 +704,14 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
                         'message': 'OPENID_REUSE_INVALID:复用状态已失效（20分钟），请重新取码'}), 400
     if used >= WX_OPENID_REUSE_MAX:
         return jsonify({'success': False,
-                        'message': 'OPENID_REUSE_INVALID:该微信已尝试 %d 个号（上限 %d），请重新取码'
+                        'message': 'OPENID_REUSE_INVALID:该授权身份已尝试 %d 个号（上限 %d），请重新取码'
                                    % (used, WX_OPENID_REUSE_MAX)}), 400
     try:
         from mcd_api import set_active_d
         lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
         lm.load_credentials()
         lm.apply_location(province, city)
-        lm.d, lm.token = '', token   # 微信链路只临时用 d 发码，凭证不留 d
+        lm.d, lm.token = '', token   # 授权链路只临时用 d 发码，凭证不留 d
         if d:
             try:
                 set_active_d(d)
@@ -786,7 +786,7 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
         return jsonify({'success': True, 'data': {
             'openid': openid[:24] + '…', 'openid_full': openid,
             'd': 'yes' if d else 'no', 'reused': True, 'proxy_url': _pin, 'proxy': _pin},
-            'message': '复用微信授权，验证码已发送'})
+            'message': '复用授权身份，验证码已发送'})
     except Exception as e:
         app.logger.error(f'[wx_prepare] {phone} 复用异常: {e}')
         return jsonify({'success': False, 'message': '复用发码异常: ' + str(e)[:150]}), 500
@@ -794,11 +794,11 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
 
 @app.route('/api/login/wx_prepare', methods=['POST'])
 def login_wx_prepare():
-    """微信授权绑定-阶段1：wxCode → openid + 发短信。
+    """授权绑定-阶段1：wxCode → openid + 发短信。
 
     时序（2026-12-06 抓包）：login/wx 拿 openid → sms/send 发码。
     这里的「取号」由 register_worker 用接码平台完成（和普通注册一样），
-    wxCode 由 worker 从微信授权供应商取好后传进来。
+    wxCode 由 worker 从加强授权供应商取好后传进来。
 
     入参：phone, wx_code, city, province, merchant_id, with_d(bool), custom_d(可选)
     暂存：openid/token/d 写 Redis Hash（TTL 15 分钟），供 wx_bind 阶段读取。
@@ -832,7 +832,7 @@ def login_wx_prepare():
         lm.apply_location(province, city)
 
         # 设备指纹 D 策略：custom_d（指定）> with_d（逐个号从池领一套，只用于本次发码）> 不带
-        # 2026-12-07 老板定：微信注册的号在「凭证 / 账号池」里都不留 d，
+        # 2026-12-07 老板定：授权注册的号在「凭证 / 账号池」里都不留 d，
         # 所以这里领到的 d 只临时用于 login/wx + sms/send，**不调 ensure_device/_persist_device**。
         d = ''
         token = ''
@@ -896,7 +896,7 @@ def login_wx_prepare():
         if not token:
             token = generate_token()
         lm.token = token
-        lm.d = ''   # 微信链路不在凭证里留 d（发码用请求头 d 即可）
+        lm.d = ''   # 授权链路不在凭证里留 d（发码用请求头 d 即可）
         if not token:
             return jsonify({'success': False, 'message': '无法生成 deviceInfoId'}), 500
 
@@ -910,19 +910,19 @@ def login_wx_prepare():
         ok, openid, wx_sid, wx_rt, msg = mcd_api.login_wx(wx_code, token, proxies=proxies, d=d)
         if not ok:
             app.logger.error(f'[wx_prepare] {phone} login/wx 失败: {msg}')
-            return jsonify({'success': False, 'message': '微信授权失败: ' + str(msg)[:150]}), 400
+            return jsonify({'success': False, 'message': '加强授权失败: ' + str(msg)[:150]}), 400
         if wx_sid:
-            # 这个微信已经绑过号：无需走绑定，直接把会话存下来当注册完成返回
+            # 该授权账号已经绑过号：无需走绑定，直接把会话存下来当注册完成返回
             lm.refresh_token = wx_rt or ''
-            lm.d = ''   # 微信注册号凭证里不留 d
+            lm.d = ''   # 授权注册号凭证里不留 d
             lm.save_credentials(token, wx_sid, lm.meddy_id or '', refresh_token=wx_rt)
             lm.record_check('valid')
-            app.logger.info(f'[wx_prepare] {phone} 微信已绑号，直接下发会话 sid={wx_sid[:12]}…')
+            app.logger.info(f'[wx_prepare] {phone} 授权账号已绑号，直接下发会话 sid={wx_sid[:12]}…')
             return jsonify({'success': True, 'data': {
                 'already_bound': True, 'sid': wx_sid, 'token': token,
-                'meddy_id': lm.meddy_id or '', 'refresh_token': wx_rt or ''}, 'message': '微信已绑号'})
+                'meddy_id': lm.meddy_id or '', 'refresh_token': wx_rt or ''}, 'message': '授权账号已绑号'})
         if not openid:
-            return jsonify({'success': False, 'message': 'login/wx 未返回 openid（该微信可能已绑号但无会话）'}), 400
+            return jsonify({'success': False, 'message': 'login/wx 未返回 openid（该授权账号可能已绑号但无会话）'}), 400
 
         # ★ 2026-12-14：openid 一拿到就先落盘（used=0），万一发码 707053，
         #   重试可以直接用这个 openid 重发，不用重新取码（不重复扣积分）。
@@ -935,7 +935,7 @@ def login_wx_prepare():
         except Exception as e:
             app.logger.warning(f'[wx_prepare] {phone} 提前暂存 openid 失败(忽略): {e}')
 
-        # 阶段1b：sms/send 发码（tel 加密），与微信登录同一个 token/d
+        # 阶段1b：sms/send 发码（tel 加密），与授权登录同一个 token/d
         ok, msg = mcd_api.send_verification_code(phone, token, proxies=proxies, d=d)
         # 2026-12-14：设备池已废弃，这里不再回写 mcd:device:*（dev_id 是农场 deviceId，
         # 不在池里）；D 流水由 worker 注册成功后调平台 /client/dpool/record 记账。
@@ -974,15 +974,15 @@ def login_wx_prepare():
             'openid': openid[:24] + '…', 'openid_full': openid,
             'd': 'yes' if d else 'no', 'reused': False,
             'device_id': dev_id, 'proxy_url': pinned_proxy, 'proxy': pinned_proxy},
-            'message': '微信授权成功，验证码已发送'})
+            'message': '加强授权成功，验证码已发送'})
     except Exception as e:
         app.logger.error(f'[wx_prepare] {phone} 异常: {e}')
-        return jsonify({'success': False, 'message': '微信授权异常: ' + str(e)[:150]}), 500
+        return jsonify({'success': False, 'message': '加强授权异常: ' + str(e)[:150]}), 500
 
 
 @app.route('/api/login/wx_bind', methods=['POST'])
 def login_wx_bind():
-    """微信授权绑定-阶段2：用验证码 + 暂存的 openid 调 login/bind，落凭证。
+    """授权绑定-阶段2：用验证码 + 暂存的 openid 调 login/bind，落凭证。
 
     入参：phone, verify_code, city, province, merchant_id
     返回：success, data{sid, token, meddy_id, refresh_token}, message
@@ -1035,7 +1035,7 @@ def login_wx_bind():
 
         # 落凭证（复用 LoginManager 原子写，保留 d/province/city）
         lm.token = token
-        lm.d = ''   # 微信注册号凭证里不留 d（2026-12-07 老板定）
+        lm.d = ''   # 授权注册号凭证里不留 d（2026-12-07 老板定）
         lm.refresh_token = rt or ''
         lm.save_credentials(token, sid, meddy_id, refresh_token=rt)
         lm.record_check('valid')
@@ -1049,7 +1049,7 @@ def login_wx_bind():
             # 2026-12-14：把本次这只 d / 设备号 / 钉住的代理带回去，worker 好记 D 流水
             # 和「注册成功后假启动也走同一条代理」。
             'd': d, 'device_id': (st.get('device_id') or ''), 'proxy_url': (st.get('proxy_url') or '')},
-            'message': '微信绑定注册成功'})
+            'message': '授权绑定注册成功'})
     except Exception as e:
         app.logger.error(f'[wx_bind] {phone} 异常: {e}')
         return jsonify({'success': False, 'message': '绑定异常: ' + str(e)[:150]}), 500
