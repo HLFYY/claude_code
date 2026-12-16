@@ -679,7 +679,10 @@ def _zdtps_parse(text: str) -> List[str]:
 
 def _zdtps_extract(cfg: Dict, province: Optional[str] = None, city: Optional[str] = None,
                    count: int = 1, timeout: int = 12) -> List[str]:
-    """站大爷提 count 个。adr 先 "省,市";无结果退"仅省"(同省任意);仍无则不限地区。"""
+    """站大爷提 count 个。adr 市级只传市名;无结果退省名(同省任意);仍无则不限地区。
+
+    注意 adr 多词是并列 OR 而非「省,市」层级，拼「广东,深圳」会被省级词放宽到全省。
+    """
     conn = _zdtps_conn(cfg)
     if not (conn['inst_id'] and conn['akey'] and conn['extract_url']):
         log_info(f'❌ 站大爷配置缺失(inst_id/akey/url): {conn}')
@@ -692,10 +695,10 @@ def _zdtps_extract(cfg: Dict, province: Optional[str] = None, city: Optional[str
     base.setdefault('type', 2)     # 2=JSON(ip 在 data.proxy_list);=1 时按文本每行兜底解析
     extract_url = conn['extract_url']
     adrs: List[Optional[str]] = []
-    if province and city:
-        adrs.append(f'{province},{city}')
+    if city:
+        adrs.append(city)          # 市级只传市名（多词逗号是 OR，不能拼“省,市”）
     if province:
-        adrs.append(province)
+        adrs.append(province)      # 市级无货再放宽到省（v2 路由是否回退由 city_fallback 决定）
     if not adrs:
         adrs.append(None)
     for adr in adrs:
