@@ -983,6 +983,50 @@ def get_available_coupons(token, sid, store_code, order_type=1, coupon_ids=None,
     return True, {'coupons': coupons}, f'共 {len(coupons)} 张券'
 
 
+def get_rightcard_detail(token, sid, membership_code='116', proxies=None):
+    """GET /bff/promotion/coupons/rightCard/detail/v3?membershipCode=116 —— 查账号名下某张权益卡。
+
+    2026-12-16 实测（100014 13104888683 有卡 / 100003 15507672233 无卡，均走代理）：
+      - 有卡：data.title='早餐卡'、data.period='有效期：2026-11-30至2026-12-24'、
+              data.phraseText='有效期至2026-12-24'、data.faceUrl 有卡面图、buttonText='去续费'
+      - 无卡：data.title 仍为'早餐卡'，但 data.period='--'、phraseText='--'、faceUrl 空
+      - data.benefits（早餐6折/麦咖啡9.9元）是静态权益介绍，有无卡都返回，不能用来判断
+
+    判断口径：**period 有真实有效期（不是 '--'）→ 有卡**。title 人人都有，不可判断。
+
+    Args:
+        token: 设备 Token
+        sid: 会话 SID
+        membership_code: 权益卡 code（116=早餐卡，106=麦金卡）
+        proxies: 代理字典
+
+    Returns:
+        (success, {'has_card': bool, 'title': str, 'period': str,
+                   'phrase_text': str, 'face_url': str, 'button_text': str, 'raw': dict}, message)
+    """
+    path = '/bff/promotion/coupons/rightCard/detail/v3'
+    params = {'membershipCode': str(membership_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path=path, query_params=params)
+    url = f'{API_BASE}{path}'
+    success, data, message = make_request('GET', url, headers, params=params, proxies=proxies)
+    if not success:
+        return False, {}, message
+    raw = data or {}
+    period = str(raw.get('period') or '').strip()
+    has_card = bool(period) and period != '--'
+    out = {
+        'has_card': has_card,
+        'title': str(raw.get('title') or '').strip(),
+        'period': period,
+        'phrase_text': str(raw.get('phraseText') or '').strip(),
+        'face_url': str(raw.get('faceUrl') or '').strip(),
+        'button_text': str(raw.get('buttonText') or '').strip(),
+        'raw': raw,
+    }
+    return True, out, ('有早餐卡' if has_card else '无早餐卡')
+
+
 def get_product_detail(token, sid, product_code, store_code, be_code='', order_type=1, daypart_code=None,
                        card_id='', coupon_code='', coupon_id='', channel_code='03', order_mode='0',
                        page_source=1, pin_id='', product_promotions=None, proxies=None):
