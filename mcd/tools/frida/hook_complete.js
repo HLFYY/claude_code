@@ -58,7 +58,9 @@ Java.perform(function() {
         var HmacUtils = Java.use("pf.d");
 
         // Hook 所有重载版本
-        HmacUtils.a.overload('java.lang.String', 'java.lang.String').implementation = function(key, message) {
+        var OldHmac = HmacUtils.a.overload(
+            'java.lang.String', 'java.lang.String');
+        OldHmac.implementation = function(key, message) {
             console.log("\n" + "*".repeat(100));
             console.log("HMAC-SHA256 签名调用");
             console.log("*".repeat(100));
@@ -80,7 +82,7 @@ Java.perform(function() {
                 console.log("... (剩余 " + (message.length - 300) + " 字节)");
             }
 
-            var result = this.a(key, message);
+            var result = OldHmac.call(this, key, message);
 
             console.log("\n【签名结果】");
             console.log(result);
@@ -92,7 +94,46 @@ Java.perform(function() {
         console.log("✓ HMAC 签名方法 Hook 成功");
 
     } catch(e) {
-        console.log("[ERROR] Hook HMAC 方法失败: " + e);
+        console.log("[INFO] 旧版 pf.d.a 不可用，尝试新版 qf.e.d: " + e);
+
+        // 新版回退：qf.e.d(String v4sk, byte[] data) -> byte[]
+        // 仅在旧版方法失败后安装，避免同时 Hook 两套实现。
+        try {
+            var NewSignatureInterceptor = Java.use("qf.e");
+            var NewHmac = NewSignatureInterceptor.d.overload(
+                'java.lang.String', '[B');
+            var JString = Java.use("java.lang.String");
+
+            NewHmac.implementation = function(key, data) {
+                var result = NewHmac.call(this, key, data);
+
+                try {
+                    var message = JString.$new(data, "UTF-8").toString();
+                    console.log("\n" + "*".repeat(100));
+                    console.log("新版 HMAC-SHA256: qf.e.d(String, byte[])");
+                    console.log("【密钥】\n" + key);
+                    console.log("【待签名消息】长度: " + data.length + " 字节");
+                    console.log(message);
+                    console.log("【消息可视化】(用 | 表示 \\n):");
+                    console.log(message.replace(/\n/g, '\n|\n'));
+
+                    var digest = [];
+                    for (var i = 0; i < result.length; i++) {
+                        digest.push(("0" + (result[i] & 0xff).toString(16)).slice(-2));
+                    }
+                    console.log("【签名结果 HEX】\n" + digest.join(''));
+                    console.log("*".repeat(100) + "\n");
+                } catch(logError) {
+                    console.log("[WARN] 新版 HMAC 日志读取失败: " + logError);
+                }
+
+                return result;
+            };
+
+            console.log("✓ 新版 HMAC qf.e.d(String, byte[]) Hook 成功");
+        } catch(newError) {
+            console.log("[ERROR] 新旧 HMAC 方法均 Hook 失败: " + newError);
+        }
     }
 
     // ========== 第三部分：Hook 签名拦截器 ==========
@@ -101,8 +142,10 @@ Java.perform(function() {
 
     try {
         var MCDSignatureInterceptor = Java.use("qf.e");
+        var Intercept = MCDSignatureInterceptor.intercept.overload(
+            'okhttp3.Interceptor$Chain');
 
-        MCDSignatureInterceptor.intercept.implementation = function(chain) {
+        Intercept.implementation = function(chain) {
             console.log("\n" + "=".repeat(100));
             console.log("MCDSignatureInterceptor.intercept() 被调用");
             console.log("=".repeat(100));
@@ -126,7 +169,7 @@ Java.perform(function() {
             }
 
             // 调用原始方法
-            var result = this.intercept(chain);
+            var result = Intercept.call(this, chain);
 
             var newRequest = result.request();
             var newHeaders = newRequest.headers();
@@ -135,6 +178,8 @@ Java.perform(function() {
             console.log("  Date: " + newHeaders.get("date"));
             console.log("  Authorization: " + newHeaders.get("authorization"));
             console.log("  X-Hmac-Digest: " + newHeaders.get("x-hmac-digest"));
+            console.log("  sv: " + newHeaders.get("sv"));
+            console.log("  x-mcd-sign: " + newHeaders.get("x-mcd-sign"));
 
             console.log("=".repeat(100) + "\n");
 
@@ -181,9 +226,10 @@ Java.perform(function() {
 
     try {
         var Base64 = Java.use("android.util.Base64");
+        var Base64Encode = Base64.encodeToString.overload('[B', 'int');
 
-        Base64.encodeToString.overload('[B', 'int').implementation = function(input, flags) {
-            var result = this.encodeToString(input, flags);
+        Base64Encode.implementation = function(input, flags) {
+            var result = Base64Encode.call(this, input, flags);
 
             // 只打印签名长度的 Base64（通常 44 字符）
             if (result.length > 30 && result.length < 100) {

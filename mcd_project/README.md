@@ -62,7 +62,8 @@
 ```
 mcd_project/
 ├── 【核心 API 与登录】
-│   ├── mcd_api.py                 # 核心 API：v4 签名 / AES 加密 / 全部业务接口；set_active_d / set_active_tid 注入 d/tid
+│   ├── mcd_api.py                 # 核心 API：AES 加密 / 全部业务接口
+│   ├── mcd_headers.py             # 业务 HTTP 请求头、请求级上下文，以及 D 值换 B 值
 │   ├── login_manager.py           # 登录管理：多账号/凭证/自动代理/ensure_device(领设备)/ensure_tid(激活 tid)
 │   ├── mcd_server.py              # HTTP API 服务：登录(/api/login/*) + 业务(/api/mcd/*) + 代理管理
 │   ├── config.py                  # 配置：Redis、代理(PROXY_*)、验证码(CAPTCHA_LOGIN_CONFIG)、设备池(DEVICE_POOL_CONFIG)
@@ -98,6 +99,19 @@ mcd_project/
         ├── 数美box字段含义.md
         └── 逆向需求_a2a97.md
 ```
+
+## D 值换 B 值
+
+`mcd_headers.get_b_from_d` 接收已有的 `D + Base64(注册 JSON)` 字符串，向数美注册接口提交解码后的报文，成功时直接返回 `B + deviceId` 字符串：
+
+```python
+from mcd_headers import get_b_from_d, build_headers
+
+b_value = get_b_from_d(d_value, proxies=None, timeout=20)
+headers = build_headers(token, d=b_value)
+```
+
+也可以传解码后的注册 JSON 字符串或 `mcd_shumei_d.make_box(...)` 返回的 dict；不能直接传原始设备 shortbox。dict 会按原生报文格式序列化，D 字符串中的原始报文字节则保持不变。此过程需要联网，不是离线算法转换；不依赖 Redis、设备模板或登录管理器，也不会自动重试或切换代理。需要代理时传入 requests 格式的 `{'http': 'http://host:port', 'https': 'http://host:port'}`，后续业务请求可复用该代理。输入或响应格式错误抛出 `ValueError`，注册拒绝或缺少有效设备 ID 抛出 `RuntimeError`，网络及 HTTP 错误保留 requests 异常。
 
 ## 文档索引
 

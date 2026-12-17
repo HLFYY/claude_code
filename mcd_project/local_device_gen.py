@@ -15,6 +15,7 @@ import os
 import json
 import time
 import random
+import string
 import uuid
 
 import requests
@@ -30,8 +31,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # ⚠️ 一份模板只配少量号:a2/a97 是数美「每次注册唯一」的现签 token,复用一份灌多台会被识别为克隆→整组连坐封。
 #    详见 ../mcd/docs/踩坑与结论日志.md(a2/a97、706070 批量封号根源)。
 TEMPLATE_DIR = os.path.join(HERE, 'device_templates')
-# ACTIVE_TEMPLATE = 'shortbox_STK-AL00_20261022.json'  # 当前干净模板(MOA-AL00 已烧)
-ACTIVE_TEMPLATE = 'shortbox_J510FN-dalao_20261030.json'
+ACTIVE_TEMPLATE = 'shortbox_STK-AL00_20261022.json'  # 当前干净模板(MOA-AL00 已烧)
+# ACTIVE_TEMPLATE = 'shortbox_J510FN-dalao_20261030.json'
 # ACTIVE_TEMPLATE = 'shortbox_A156E-dalao-au_20261102.json'
 TEMPLATE = json.load(open(os.path.join(TEMPLATE_DIR, ACTIVE_TEMPLATE), encoding='utf-8'))
 
@@ -111,6 +112,61 @@ def gen_shortbox():
     return box, m
 
 
+def gen_shortbox_random(package_name='com.mcdonalds.gma.cn'):
+    """按截图中可辨认的最终赋值生成实验模板，返回 (box, model_dict)。
+
+    不读取 TEMPLATE，也不执行 SHORTBOX_WHITELIST 过滤。包名使用当前 App；
+    a56 固定使用截图内容。
+    model_dict 仅包含截图中生成的 model，不补造未展示的机型属性。
+    """
+    radio_version = 'M_V3_P10,M_V3_P10,' + ''.join(
+        random.choice('abcdef' + string.digits) for _ in range(10)
+    )
+    model = ''.join(random.choice('abcdef' + string.digits) for _ in range(8))
+    box = {
+        'a1': 'all',
+        'a4': '1',
+        'a5': 'wap1',
+        'a6': 'android',
+        'a9': int(time.time() * 1000),
+        'a10': '11',
+        'a7': '3.8.0',
+        'a62': f'/data/user/0/{package_name}/files',
+        'a64': {'suc': '1', 'enable': '0', 'service': []},
+        'a56': 'OU=xm4399, O=xm4399, L=xiamen',
+        'a72': {
+            'temp': 339 + random.randint(20, 80),
+            'vol': 4 + random.randint(20, 80),
+            'level': 100,
+            'scale': 100,
+            'status': 5,
+        },
+        'a15': 'false',
+        'a18': {
+            'ro.boot.hardware': 'mt6833',
+            'gsm.sim.state': 'ABSENT,ABSENT',
+            'gsm.operator.alpha': '',
+            'sys.usb.state': 'adb',
+            'ro.debuggable': '0',
+        },
+        'a19': '02:00:00:00:00:00',
+        'a24': os.urandom(8).hex(),
+        'a29': radio_version,
+        'a11': package_name,
+        'a57': 135081974,
+        'a60': 'u0_a225',
+        'a63': [
+            'InputMethodInfo{com.baidu.input_oppo/.ImeService, '
+            'settings: com.baidu.input.ImeMainConfigActivity}'
+        ],
+        'a31': '192.168.31.%d' % random.randint(2, 250),
+        'a34': 2203000,
+        'a36': '720,1448,320',
+        'a32': 8,
+    }
+    return box, {'model': model}
+
+
 def new_short_proxy(tries=3):
     """提一个神龙短效代理(随机支持城市,每次新)。返回 (proxies_dict, 'city/ip:port') 或 (None, None)。"""
     for _ in range(tries):
@@ -136,6 +192,7 @@ def register_local(use_proxy=True, proxies=None, pinfo=None, proxy_retries=5, ti
         {d, smid, model, android_id, token, shortbox, proxy} 或 None(被拒/代理不可用)。
     """
     box, m = gen_shortbox()
+    # box, m = gen_shortbox_random()
     body = _box_json(make_box(
         json.dumps(box, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')))
     print(box)

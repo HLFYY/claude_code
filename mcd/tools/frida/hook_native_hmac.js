@@ -52,12 +52,17 @@ Java.perform(function() {
                 if (HMAC_Init_ex) {
                     Interceptor.attach(HMAC_Init_ex, {
                         onEnter: function(args) {
-                            this.key = args[2];
-                            this.keyLen = args[3].toInt32();
+                            // OpenSSL: HMAC_Init_ex(ctx, key, key_len, md, impl)
+                            this.key = args[1];
+                            this.keyLen = args[2].toInt32();
                             console.log("\n[HMAC_Init_ex] 密钥长度: " + this.keyLen);
                             if (this.keyLen > 0 && this.keyLen < 200) {
-                                var keyData = Memory.readUtf8String(this.key, this.keyLen);
-                                console.log("[HMAC_Init_ex] 密钥: " + keyData);
+                                try {
+                                    var keyData = Memory.readUtf8String(this.key, this.keyLen);
+                                    console.log("[HMAC_Init_ex] 密钥: " + keyData);
+                                } catch(readError) {
+                                    console.log("[WARN] 读取 HMAC 密钥失败: " + readError);
+                                }
                             }
                         }
                     });
@@ -126,8 +131,10 @@ Java.perform(function() {
     // ========== 第三部分：Hook Java 层拦截器（备用） ==========
     try {
         var MCDSignatureInterceptor = Java.use("qf.e");
+        var Intercept = MCDSignatureInterceptor.intercept.overload(
+            'okhttp3.Interceptor$Chain');
 
-        MCDSignatureInterceptor.intercept.implementation = function(chain) {
+        Intercept.implementation = function(chain) {
             var request = chain.request();
             var url = request.url();
 
@@ -135,11 +142,13 @@ Java.perform(function() {
             console.log("[Java 拦截器] " + request.method() + " " + url.toString());
             console.log("=".repeat(100));
 
-            var result = this.intercept(chain);
+            var result = Intercept.call(this, chain);
 
             var newHeaders = result.request().headers();
             console.log("Authorization: " + newHeaders.get("authorization"));
             console.log("X-Hmac-Digest: " + newHeaders.get("x-hmac-digest"));
+            console.log("sv: " + newHeaders.get("sv"));
+            console.log("x-mcd-sign: " + newHeaders.get("x-mcd-sign"));
             console.log("=".repeat(100) + "\n");
 
             return result;

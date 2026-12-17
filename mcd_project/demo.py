@@ -1,6 +1,7 @@
 import json
 import re
 import sys
+import time
 from datetime import datetime
 from urllib.parse import quote
 import requests
@@ -511,6 +512,32 @@ if __name__ == '__main__':
     # 用法: python demo.py <local|online> [last|first]   默认 local last
     #   last  = 套餐自动取最后一个（麦金卡365天 ¥118, skuId=12536）
     #   first = 套餐自动取第一个
-    env = sys.argv[1] if len(sys.argv) > 1 else 'local'
-    sku_pick = sys.argv[2] if len(sys.argv) > 2 else 'last'
-    run_mcgold_from_excel(env=env, sku_pick=sku_pick)
+    # env = sys.argv[1] if len(sys.argv) > 1 else 'local'
+    # sku_pick = sys.argv[2] if len(sys.argv) > 2 else 'last'
+    # run_mcgold_from_excel(env=env, sku_pick=sku_pick)
+
+    for i in range(30):
+        import requests
+
+        headers = {
+            'accept': 'application/json, text/plain, */*',
+            'accept-language': 'en,zh-CN;q=0.9,zh;q=0.8',
+            'authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoyNCwidXNlcm5hbWUiOiJhamllOjEwMDAwMyIsInJvbGUiOiJtZW1iZXIiLCJtZXJjaGFudF9pZCI6MTAwMDAzLCJkaXN0cmlidXRvcl9hY2NvdW50X2lkIjowLCJzZXNzaW9uX2lkIjoiMmFkNTBmOWI1ODA3YmE2OTA5OGQ4ZTE5YmJhNDNjMTYiLCJleHAiOjE3OTY5NjYzNzgsImlhdCI6MTc5NjM2MTU3OH0.RUsYMQz0IIkXzbC6NCKCrSa9d7buHMR6BligqJ94lKg',
+            'content-length': '0',
+            'origin': 'https://connorguo.top',
+            'priority': 'u=1, i',
+            'referer': 'https://connorguo.top/mkt_pc/register?tab=smstest',
+            'sec-ch-ua': '"Chromium";v="146", "Not-A.Brand";v="24", "Google Chrome";v="146"',
+            'sec-ch-ua-mobile': '?0',
+            'sec-ch-ua-platform': '"macOS"',
+            'sec-fetch-dest': 'empty',
+            'sec-fetch-mode': 'cors',
+            'sec-fetch-site': 'same-origin',
+            'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36',
+        }
+
+        response = requests.post('https://connorguo.top/mkt_api/api/v1/admin/register/platforms/2/sms-take', headers=headers)
+        print(i, response.text)
+        if response.json().get('code') == 200:
+            break
+        time.sleep(30)
