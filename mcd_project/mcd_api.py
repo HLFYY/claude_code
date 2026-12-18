@@ -91,6 +91,9 @@ BIZ_MAP = {
     '/bff/order/confirmation/promotion': ('202', '1020'),
     '/bff/order/confirmation/addon': ('', ''),        # 11-26 真机实测不带场景头（原 202/1012 是旧版入口）
     '/bff/order/confirmation/rightcard': ('202', '1019'),
+    # 真机 2026-12-18 抓包 flows_261218-1315：结算页勾选订单级券（5元到店取餐福利金）
+    # PUT /bff/order/confirmation/carts，场景头 202/1018；body 带 useCouponList
+    '/bff/order/confirmation/carts': ('202', '1018'),
     '/bff/order/orders': ('202', '1012'),
     '/bff/order/orders/list': ('202', '1006'),
     '/bff/cashier/channels': ('501', '1001'),
@@ -1413,7 +1416,7 @@ def get_order_validation_info(token, sid, store_code, channel_code='03', order_t
 def get_order_promotion_info(token, sid, store_code, cart_items, be_type='1', daypart_code=None,
                              order_type='1', eat_type_code='eat-in', tableware_code='no',
                              order_mode='0', pin_id='', real_total_amount='0', proxies=None,
-                             menu_card_list=None):
+                             menu_card_list=None, use_coupon_list=None, promotion_list=None):
     """
     获取促销/优惠券信息 (对应 curl: /bff/order/confirmation/promotion)
     购物车点击去结算请求2
@@ -1469,6 +1472,12 @@ def get_order_promotion_info(token, sid, store_code, cart_items, be_type='1', da
         "tablewareCode": tableware_code,
         "time": ""
     }
+    # 订单级券（如麦金卡 5元到店取餐福利金）：真机在选中券后 promotion/orders 两步
+    # 都要原样带 useCouponList + promotionList，否则券不进单（2026-12-18 抓包实证）。
+    if use_coupon_list:
+        body_data["useCouponList"] = use_coupon_list
+    if promotion_list:
+        body_data["promotionList"] = promotion_list
     body_str = json.dumps(body_data, separators=(',', ':'))
 
     headers = build_headers(token, sid=sid, body=body_str, method='POST', path='/bff/order/confirmation/promotion')
@@ -1521,7 +1530,8 @@ def submit_order(token, sid, store_code, cart_items, be_type='1', daypart_code=N
                 order_type='1', eat_type_code='eat-in', tableware_code='no',
                 order_mode='0', pin_id='', latitude=0.0, longitude=0.0,
                 date='', time='', menu_card_list=None, real_total_amount=0,
-                sec_verify=None, pin_proxy=None, proxies=None):
+                sec_verify=None, pin_proxy=None, proxies=None,
+                use_coupon_list=None, promotion_list=None):
     """
     提交订单 (对应 curl: /bff/order/orders)
     使用 v5 加密
@@ -1584,6 +1594,12 @@ def submit_order(token, sid, store_code, cart_items, be_type='1', daypart_code=N
         "tablewareCode": tableware_code,
         "time": time
     }
+    # 订单级券（麦金卡 5 元到店取餐福利金）：真机提单必带 useCouponList + promotionList，
+    # 且 realTotalAmount 用勾选券后的金额；不带则券不生效（2026-12-18 抓包实证）。
+    if use_coupon_list:
+        body_data["useCouponList"] = use_coupon_list
+    if promotion_list:
+        body_data["promotionList"] = promotion_list
     body_str = json.dumps(body_data, separators=(',', ':'))
     path = '/bff/order/orders'
     url = f'{API_BASE}{path}'
@@ -2194,6 +2210,47 @@ def put_order_rightcard(token, sid, store_code, cart_items, daypart_code=None,
     headers = build_headers(token, sid=sid, body=body, method='PUT',
                             path='/bff/order/confirmation/rightcard')
     url = f'{API_BASE}/bff/order/confirmation/rightcard'
+    return make_request('PUT', url, headers, data=body, proxies=proxies)
+
+
+def put_order_confirmation_carts(token, sid, store_code, cart_items, daypart_code=None,
+                                 be_type='1', eat_type_code='eat-in', tableware_code='no',
+                                 real_total_amount='0', menu_card_list=None,
+                                 order_type='1', order_mode='0', pin_id='',
+                                 use_coupon_list=None, promotion_list=None, proxies=None):
+    """PUT /bff/order/confirmation/carts —— 结算页勾选订单级券（2026-12-18 真机抓包）
+
+    真机 flows_261218-1315(1).mitm：
+      validationinfo 返回 orderCouponInfo.couponList[0].isSelect=false；
+      PUT /bff/order/confirmation/carts 带 useCouponList 选中后，
+      返回的 confirmInfo.productPriceInfo.realTotalAmount 从 39.9 变 34.9，
+      orderCouponInfo.couponList[0].isSelect=true；
+      后续 promotion / orders 两步原样带 useCouponList + promotionList。
+    场景头 202/1018（biz_from=1018，与 rightcard 的 1019 不同）。
+    """
+    if daypart_code is None:
+        daypart_code = get_current_daypart_code()
+    body_data = {
+        "activityOrder": 0, "autoMatch": False, "beType": be_type,
+        "cartItems": cart_items, "customerConfirm": False, "date": "",
+        "dayPartCode": str(daypart_code), "driveDuration": -1,
+        "driveDurationNew": -1, "eatTypeCode": eat_type_code,
+        "expectDeliveryDateCode": "", "latitude": 0.0, "longitude": 0.0,
+        "menuCardList": menu_card_list if menu_card_list is not None else [],
+        "orderMode": order_mode, "orderType": order_type, "pinId": pin_id,
+        "pinType": 0, "realTotalAmount": str(real_total_amount),
+        "simulationTest": 0, "skipDtTimeCheck": False, "skipPriceChange": False,
+        "source": 0, "storeCode": store_code, "tablewareCode": tableware_code,
+        "time": "",
+    }
+    if use_coupon_list:
+        body_data["useCouponList"] = use_coupon_list
+    if promotion_list:
+        body_data["promotionList"] = promotion_list
+    body = json.dumps(body_data, separators=(',', ':'), ensure_ascii=False)
+    headers = build_headers(token, sid=sid, body=body, method='PUT',
+                            path='/bff/order/confirmation/carts')
+    url = f'{API_BASE}/bff/order/confirmation/carts'
     return make_request('PUT', url, headers, data=body, proxies=proxies)
 
 
