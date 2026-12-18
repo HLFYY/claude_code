@@ -2240,7 +2240,9 @@ def put_order_confirmation_carts(token, sid, store_code, cart_items, daypart_cod
         "orderMode": order_mode, "orderType": order_type, "pinId": pin_id,
         "pinType": 0, "realTotalAmount": str(real_total_amount),
         "simulationTest": 0, "skipDtTimeCheck": False, "skipPriceChange": False,
-        "source": 0, "storeCode": store_code, "tablewareCode": tableware_code,
+        # 真机 2026-12-18 抓包 flows_261218-1315：结算页 confirmation/carts 的
+        # source=3（promotion/orders 也是 3）；传 0 会被麦当劳判 701002 参数无效。
+        "source": 3, "storeCode": store_code, "tablewareCode": tableware_code,
         "time": "",
     }
     if use_coupon_list:
