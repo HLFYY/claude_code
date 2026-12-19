@@ -38,7 +38,7 @@ TARGET_PROV = 12         # 只给省份的任务，该省备几条
 DAILY_CAP = 300          # 每天造多少条封顶
 COUNT_PER_REQ = 5        # 单请求造几条
 MAX_REQ_PER_ROUND = 10   # 单轮最多几个请求
-INTERVAL = 30            # 轮询间隔（秒）
+INTERVAL = 15            # 轮询间隔（秒）
 CLEAN_EVERY = 60         # 清扫间隔（秒）
 
 PLAT = config.DPOOL_PLATFORM
