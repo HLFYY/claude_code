@@ -151,21 +151,6 @@ def demand():
         """)
         rows = [(str(r[0] or '').strip(), str(r[1] or '').strip(), int(r[2]), int(r[3] or 0))
                 for r in cur.fetchall()]
-        # 第二路需求（2026-12-19）：号池里还躺着的 idle 号，按号段归属城市算。
-        # 号是商户上传的实体卡，卡在哪个城市就得给哪个城市备 D —— 号与 D 必须同城。
-        try:
-            cur2 = conn.cursor()
-            cur2.execute("""
-                select province, city, count(*) n
-                  from register_pool_numbers
-                 where status = 'idle'
-                   and coalesce(city,'') <> ''
-                 group by province, city
-            """)
-            for pr, ct, n in cur2.fetchall():
-                rows.append((str(pr or '').strip(), str(ct or '').strip(), int(n), 1))
-        except Exception as e:
-            log('读号池号段分布失败: %s' % e)
         conn.close()
         # 同一 省+市 合并（任务需求 + 号池需求）
         agg = {}
