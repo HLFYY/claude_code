@@ -217,8 +217,9 @@ def fill_round():
     snap = snapshot()
     if not snap:
         return 0
-    by_city = snap.get('by_city') or {}
-    by_prov = snap.get('by_province') or {}
+    # 用「池内总量（含未满 90 秒）」算缺口，否则每轮都会把刚造还没熟的当成缺货重复造
+    by_city = snap.get('free_city') or snap.get('by_city') or {}
+    by_prov = snap.get('free_province') or snap.get('by_province') or {}
     rows = demand()
     if not rows:
         return 0
