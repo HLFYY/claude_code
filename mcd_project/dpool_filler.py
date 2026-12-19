@@ -55,8 +55,6 @@ MYSQL = dict(host='127.0.0.1', user='account', password='iln1OliImzAD12LCrzXo',
              database='account', charset='utf8mb4')
 
 _log_lock = threading.Lock()
-_m_lock = threading.Lock()
-_m_idx = [0]
 
 
 def log(msg):
@@ -181,18 +179,36 @@ def demand():
 
 
 # ---------- 造池 ----------
-def _next_merchant():
-    with _m_lock:
-        m = MERCHANTS[_m_idx[0] % len(MERCHANTS)]
-        _m_idx[0] += 1
-        return m
+_active_cache = {'at': 0.0, 'mids': []}
+
+
+def active_merchants():
+    """当前有 running 任务的四家商户（交集）。这些商户正在用代理、出口已验证，
+    造 D 优先复用其代理；30 秒缓存避免每轮都查库。"""
+    now = time.time()
+    if now - _active_cache['at'] < 30 and _active_cache['mids']:
+        return _active_cache['mids']
+    mids = []
+    try:
+        conn = pymysql.connect(**MYSQL)
+        cur = conn.cursor()
+        cur.execute("SELECT DISTINCT merchant_id FROM register_tasks WHERE status='running' AND hidden=0")
+        running = {str(r[0]) for r in cur.fetchall()}
+        conn.close()
+        mids = [m for m in MERCHANTS if m in running]
+    except Exception as e:
+        log('读在跑商户失败: %s' % e)
+    _active_cache['at'] = now
+    _active_cache['mids'] = mids
+    return mids
 
 
 def proxy_for(city, province):
-    """按城市取代理：四家轮流试，谁有货用谁；都取不到返回 ''。"""
+    """按城市取代理：先试在跑商户（其代理正在使用），取不到再四家轮询兜底；都没有返回 ''。"""
+    active = active_merchants()
+    order = active + [m for m in MERCHANTS if m not in active]
     tried = []
-    for _ in range(len(MERCHANTS)):
-        m = _next_merchant()
+    for m in order:
         tried.append(m)
         try:
             d = get_short_proxy(city, province=province, merchant_id=m,
@@ -201,6 +217,8 @@ def proxy_for(city, province):
             d = None
         px = (d or {}).get('http') or (d or {}).get('https') or ''
         if px:
+            if active:
+                log('  在跑商户 %s 取到代理（优先复用）' % m)
             return px, m
     log('取不到代理 city=%s province=%s（试过 %s）' % (city, province, ','.join(tried)))
     return '', ''
