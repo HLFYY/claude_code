@@ -29,7 +29,8 @@ import pymysql
 
 import config
 from d_farm import fetch_d_many
-from utils import get_short_proxy
+from utils import (get_short_proxy, get_proxy_exit, remember_proxy_exit,
+                   probe_exit_ip)
 
 # ---------- 参数 ----------
 MERCHANTS = ['100014', '100015', '100016', '100017']   # 用这四家的城市代理造
@@ -87,11 +88,25 @@ def snapshot():
     return _api('/dpool/snapshot') or {}
 
 
-def add_d(d, city, province, birth_proxy, device_id='', source='farm'):
+def add_d(d, city, province, birth_proxy, exit_ip='', device_id='', source='farm'):
     return _api('/dpool/add', {
         'd': d, 'device_id': device_id, 'token': '', 'source': source,
-        'city': city, 'province': province, 'exit_ip': '', 'birth_proxy': birth_proxy,
+        'city': city, 'province': province, 'exit_ip': exit_ip, 'birth_proxy': birth_proxy,
     }, method='POST')
+
+
+def proxy_exit_ip(px):
+    """代理的真实出口 IP（目标站眼里的那个）。先查缓存，没有就经代理探一次；失败返回 ''。"""
+    if not px:
+        return ''
+    ip_port = px.split('@')[-1].split('/')[-1]
+    cached = get_proxy_exit(ip_port)
+    if cached:
+        return cached
+    ip = probe_exit_ip(px, timeout=6)
+    if ip:
+        remember_proxy_exit(ip_port, ip)
+    return ip
 
 
 def cleanup():
@@ -199,6 +214,7 @@ def fill_city(city, province, need, budget):
     px, m = proxy_for(city, province)
     if not px:
         return 0
+    exit_ip = proxy_exit_ip(px)   # 这一轮 D 共用同一个代理，出口 IP 探一次即可
     made, reqs = 0, 0
     while need > 0 and reqs < MAX_REQ_PER_ROUND:
         reqs += 1
@@ -210,13 +226,15 @@ def fill_city(city, province, need, budget):
         if not items:
             break
         for it in items:
-            if add_d(it['d'], city, province, px, it.get('device_id') or ''):
+            if add_d(it['d'], city, province, px, exit_ip, it.get('device_id') or ''):
                 made += 1
         need -= len(items)
     if made:
         _daily_inc(made)
         log('补池 %s/%s：入库 %d 条（来源 %s，今日累计 %d/%d）'
             % (province, city, made, m, _daily_used(), DAILY_CAP))
+        if exit_ip:
+            log('  出口 IP: %s' % exit_ip)
     return made
 
 
