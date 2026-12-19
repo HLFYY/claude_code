@@ -33,9 +33,9 @@ from utils import get_short_proxy
 
 # ---------- 参数 ----------
 MERCHANTS = ['100014', '100015', '100016', '100017']   # 用这四家的城市代理造
-TARGET_CITY = 6          # 每个具体城市备几条熟 D
+TARGET_CITY = 8          # 每个具体城市备几条熟 D
 TARGET_PROV = 12         # 只给省份的任务，该省备几条
-DAILY_CAP = 300          # 每天造多少条封顶
+DAILY_CAP = 1000          # 每天造多少条封顶
 COUNT_PER_REQ = 5        # 单请求造几条
 MAX_REQ_PER_ROUND = 10   # 单轮最多几个请求
 INTERVAL = 15            # 轮询间隔（秒）
@@ -151,8 +151,30 @@ def demand():
         """)
         rows = [(str(r[0] or '').strip(), str(r[1] or '').strip(), int(r[2]), int(r[3] or 0))
                 for r in cur.fetchall()]
+        # 第二路需求（2026-12-19）：号池里还躺着的 idle 号，按号段归属城市算。
+        # 号是商户上传的实体卡，卡在哪个城市就得给哪个城市备 D —— 号与 D 必须同城。
+        try:
+            cur2 = conn.cursor()
+            cur2.execute("""
+                select province, city, count(*) n
+                  from register_pool_numbers
+                 where status = 'idle'
+                   and coalesce(city,'') <> ''
+                 group by province, city
+            """)
+            for pr, ct, n in cur2.fetchall():
+                rows.append((str(pr or '').strip(), str(ct or '').strip(), int(n), 1))
+        except Exception as e:
+            log('读号池号段分布失败: %s' % e)
         conn.close()
-        return [r for r in rows if r[0]]
+        # 同一 省+市 合并（任务需求 + 号池需求）
+        agg = {}
+        for prov, ct, n, running in rows:
+            k = (prov, ct)
+            a = agg.setdefault(k, [0, 0])
+            a[0] += n
+            a[1] = max(a[1], running)
+        return [(p, c, v[0], v[1]) for (p, c), v in agg.items() if p]
     except Exception as e:
         log('读任务需求失败: %s' % e)
         return []
