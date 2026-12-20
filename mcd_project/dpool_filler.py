@@ -28,7 +28,7 @@ import redis
 import pymysql
 
 import config
-from d_farm import fetch_d_many
+from d_farm import fetch_d
 from utils import (get_short_proxy, get_proxy_exit, remember_proxy_exit,
                    probe_exit_ip)
 
@@ -37,8 +37,7 @@ MERCHANTS = ['100014', '100015', '100016', '100017']   # 用这四家的城市�
 TARGET_CITY = 8          # 每个具体城市备几条熟 D
 TARGET_PROV = 12         # 只给省份的任务，该省备几条
 DAILY_CAP = 1000          # 每天造多少条封顶
-COUNT_PER_REQ = 5        # 单请求造几条
-MAX_REQ_PER_ROUND = 10   # 单轮最多几个请求
+MAX_PROXY_TRY = 3        # 每条 D 最多换几次代理找新出口 IP
 INTERVAL = 15            # 轮询间隔（秒）
 CLEAN_EVERY = 60         # 清扫间隔（秒）
 
@@ -105,6 +104,44 @@ def proxy_exit_ip(px):
     if ip:
         remember_proxy_exit(ip_port, ip)
     return ip
+
+
+# ---------- 已用出口 IP（一 D 一 IP，查重用）----------
+_used_ips = set()
+_used_lock = threading.Lock()
+
+
+def load_used_ips():
+    """刷新 free/assigned 已占用的出口 IP 到本地集合（每轮开始调一次）。"""
+    ips = set()
+    try:
+        conn = pymysql.connect(**MYSQL)
+        cur = conn.cursor()
+        cur.execute("""SELECT DISTINCT exit_ip FROM device_d_pools
+                       WHERE status IN ('free','assigned') AND COALESCE(exit_ip,'') <> ''""")
+        for r in cur.fetchall():
+            if r[0]:
+                ips.add(str(r[0]).strip())
+        conn.close()
+    except Exception as e:
+        log('读已用出口 IP 失败: %s' % e)
+    with _used_lock:
+        _used_ips.clear()
+        _used_ips.update(ips)
+
+
+def _is_used_ip(ip):
+    if not ip:
+        return False
+    with _used_lock:
+        return ip in _used_ips
+
+
+def _mark_used_ip(ip):
+    if not ip:
+        return
+    with _used_lock:
+        _used_ips.add(ip)
 
 
 def cleanup():
@@ -225,34 +262,44 @@ def proxy_for(city, province):
 
 
 def fill_city(city, province, need, budget):
-    """给一个城市造 need 条（不超过 budget），返回入库条数"""
+    """给一个城市逐条造 need 条（一 D 一 IP，不超过 budget），返回入库条数。"""
     need = min(need, budget, DAILY_CAP - _daily_used())
     if need <= 0:
         return 0
-    px, m = proxy_for(city, province)
-    if not px:
-        return 0
-    exit_ip = proxy_exit_ip(px)   # 这一轮 D 共用同一个代理，出口 IP 探一次即可
-    made, reqs = 0, 0
-    while need > 0 and reqs < MAX_REQ_PER_ROUND:
-        reqs += 1
+    made = 0
+    for _ in range(need):
+        if _daily_used() >= DAILY_CAP:
+            break
+        # 逐条换代理，找一个还没被占用的出口 IP；出口已占用就换代理，实在没有本轮停止（缺 IP 不造）
+        px, exit_ip = '', ''
+        for _try in range(MAX_PROXY_TRY):
+            px, m = proxy_for(city, province)
+            if not px:
+                break
+            exit_ip = proxy_exit_ip(px)
+            if exit_ip and not _is_used_ip(exit_ip):
+                break
+            log('  出口 %s 已被占用，换代理（%d/%d）'
+                % (exit_ip or '未知', _try + 1, MAX_PROXY_TRY))
+            px, exit_ip = '', ''
+        if not px or not exit_ip:
+            log('缺新出口 IP，本轮停止造 %s/%s' % (province, city))
+            break
         try:
-            items = fetch_d_many(px, count=min(COUNT_PER_REQ, need))
+            item = fetch_d(px, retries=1)
         except Exception as e:
             log('造 D 失败 %s/%s: %s' % (province, city, str(e)[:70]))
-            break
-        if not items:
-            break
-        for it in items:
-            if add_d(it['d'], city, province, px, exit_ip, it.get('device_id') or ''):
-                made += 1
-        need -= len(items)
+            continue
+        if not item or not item.get('d'):
+            continue
+        if add_d(item['d'], city, province, px, exit_ip, item.get('device_id') or ''):
+            _mark_used_ip(exit_ip)
+            made += 1
+            log('  入库 1 条（%s/%s）出口 IP: %s' % (province, city, exit_ip))
     if made:
         _daily_inc(made)
-        log('补池 %s/%s：入库 %d 条（来源 %s，今日累计 %d/%d）'
-            % (province, city, made, m, _daily_used(), DAILY_CAP))
-        if exit_ip:
-            log('  出口 IP: %s' % exit_ip)
+        log('补池 %s/%s：入库 %d 条，今日累计 %d/%d'
+            % (province, city, made, _daily_used(), DAILY_CAP))
     return made
 
 
@@ -260,6 +307,7 @@ def fill_round():
     snap = snapshot()
     if not snap:
         return 0
+    load_used_ips()   # 刷新本轮已占用的出口 IP，保证一 D 一 IP 查重基准最新
     # 用「池内总量（含未满 90 秒）」算缺口，否则每轮都会把刚造还没熟的当成缺货重复造
     by_city = snap.get('free_city') or snap.get('by_city') or {}
     by_prov = snap.get('free_province') or snap.get('by_province') or {}
@@ -284,7 +332,7 @@ def fill_round():
     left_today = DAILY_CAP - _daily_used()
     if left_today <= 0:
         return 0
-    budget_items = min(COUNT_PER_REQ * MAX_REQ_PER_ROUND, left_today)
+    budget_items = left_today
 
     made_total = 0
     with ThreadPoolExecutor(max_workers=4) as pool:
