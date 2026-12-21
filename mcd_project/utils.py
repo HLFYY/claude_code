@@ -201,6 +201,66 @@ def probe_exit_ip(proxy_url: str, timeout: int = 8) -> str:
     return ''
 
 
+# ---------- 注册发码出口互斥 + 同城锁（2026-12-21 老板定）----------
+# 一号一出口 IP：注册发码用的出口 IP 不能同时被别的号复用；出口城市必须等于注册任务城市。
+# 互斥走 Redis 集合，gunicorn 多 worker / 多机共享；TTL 兜底，避免异常退出把出口卡死。
+REG_USED_EXIT_KEY = 'mkt:reg:used_exit'
+REG_USED_EXIT_TTL = 7200   # 出口占用保留 2 小时（短效代理生命周期远短于此）
+REG_USED_EXIT_NORM = 'normal'
+
+
+def _norm_city_name(c: str) -> str:
+    c = (c or '').strip()
+    for suf in ('市', '省', '自治区', '壮族自治区', '回族自治区', '维吾尔自治区'):
+        if c.endswith(suf):
+            c = c[: -len(suf)]
+            break
+    return c
+
+
+def exit_city_ok(exit_ip: str, city: str, province: str) -> bool:
+    """出口 IP 的归属城市是否等于注册任务城市（市级口径）。
+
+    任务只给省没给市时，只校验归属省；出口城市解析不到就放行（不误伤）。"""
+    exit_ip = (exit_ip or '').strip()
+    city = (city or '').strip()
+    province = (province or '').strip()
+    if not exit_ip:
+        return True
+    ec = get_proxy_exit_city(exit_ip, resolve=True)
+    if not ec:
+        return True
+    want = city or province
+    if not want:
+        return True
+    return _norm_city_name(ec) == _norm_city_name(want)
+
+
+def reg_exit_try_use(exit_ip: str) -> bool:
+    """尝试占用一个注册出口 IP。已被占用返回 False（要求换代理）。"""
+    exit_ip = (exit_ip or '').strip()
+    if not exit_ip:
+        return True
+    try:
+        r = _get_redis()
+        ok = r.sadd(REG_USED_EXIT_KEY, exit_ip)
+        r.expire(REG_USED_EXIT_KEY, REG_USED_EXIT_TTL)
+        return bool(ok)
+    except Exception:
+        return True   # Redis 不可用时不阻断注册
+
+
+def reg_exit_release(exit_ip: str) -> None:
+    """发码最终失败后释放出口，让给别的号。"""
+    exit_ip = (exit_ip or '').strip()
+    if not exit_ip:
+        return
+    try:
+        _get_redis().srem(REG_USED_EXIT_KEY, exit_ip)
+    except Exception:
+        pass
+
+
 def get_egress_ip(timeout: int = 6, want_all: bool = False):
     """
     查当前网络【出口公网 IP】(直连,不走代理)。

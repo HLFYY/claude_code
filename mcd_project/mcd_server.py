@@ -551,6 +551,16 @@ def login_send_code():
                 if _avoid and _u == _avoid:
                     app.logger.info(f"[send_code] {phone} 取到刚失败的同一个出口 {_u}，换下一个")
                     continue
+                # 2026-12-21：一号一出口 IP + 同城锁。出口被占用或城市不符就换代理，不占 D 配额。
+                _exit = utils.get_proxy_exit(_u.split('//')[-1]) or utils.probe_exit_ip(_u)
+                if _exit:
+                    utils.remember_proxy_exit(_u.split('//')[-1], _exit)
+                    if not utils.exit_city_ok(_exit, city, province):
+                        app.logger.info(f"[send_code] {phone} 出口 {_exit} 城市不符，换下一个（要求 {city or province}）")
+                        continue
+                    if not utils.reg_exit_try_use(_exit):
+                        app.logger.info(f"[send_code] {phone} 出口 {_exit} 已被占用，换下一个")
+                        continue
                 _tries += 1
                 try:
                     _dev = _fetch_d('' if D_NO_PROXY else _u, retries=1)
@@ -573,9 +583,10 @@ def login_send_code():
             except Exception:
                 pass
             _lm._persist_device(_lm.d, _lm.device_id)
-            # 钉住的代理也落进凭证：注册成功后的假启动 / 明细里的「出生代理」都靠它
+            # 钉住的代理 + 真实出口 IP 都落进凭证：注册成功后的假启动 / 明细里的「出口 IP」都靠它
+            _exit = utils.get_proxy_exit(_dev['proxy'].split('//')[-1]) or ''
             try:
-                _lm._update_credential({'proxy_url': _dev['proxy']})
+                _lm._update_credential({'proxy_url': _dev['proxy'], 'exit_ip': _exit})
             except Exception:
                 pass
             pinned_proxy = _dev['proxy']   # 发码必须同一条出口（全程同一条）
@@ -632,6 +643,7 @@ def login_send_code():
     # proxy 回给脚本：重试时脚本把它当 avoid_proxy 传回来，就不会又落到同一个出口
     return jsonify({'success': True, 'data': {'status': 'queued', 'proxy': pinned_proxy},
                     'message': '已入队，请轮询 /api/login/captcha_status'})
+
 
 @app.route('/api/login/verify', methods=['POST'])
 def login_verify():
@@ -872,6 +884,16 @@ def login_wx_prepare():
                     if _avoid and _u == _avoid:
                         app.logger.info(f'[wx_prepare] {phone} 取到刚失败的同一个出口 {_u}，换下一个')
                         continue
+                    # 2026-12-21：一号一出口 IP + 同城锁。出口被占用或城市不符就换代理。
+                    _exit = utils.get_proxy_exit(_u.split('//')[-1]) or utils.probe_exit_ip(_u)
+                    if _exit:
+                        utils.remember_proxy_exit(_u.split('//')[-1], _exit)
+                        if not utils.exit_city_ok(_exit, city, province):
+                            app.logger.info(f'[wx_prepare] {phone} 出口 {_exit} 城市不符，换下一个（要求 {city or province}）')
+                            continue
+                        if not utils.reg_exit_try_use(_exit):
+                            app.logger.info(f'[wx_prepare] {phone} 出口 {_exit} 已被占用，换下一个')
+                            continue
                     _tries += 1
                     _dev = _fetch_d('' if D_NO_PROXY else _u, retries=1)
                     d = _dev['d']
@@ -941,18 +963,26 @@ def login_wx_prepare():
         # 不在池里）；D 流水由 worker 注册成功后调平台 /client/dpool/record 记账。
         if not ok:
             app.logger.error(f'[wx_prepare] {phone} sms/send 失败: {msg}')
+            # 2026-12-21：发码失败释放出口，让给别的号
+            try:
+                utils.reg_exit_release(utils.get_proxy_exit((pinned_proxy or '').split('//')[-1]))
+            except Exception:
+                pass
             # 失败也把 openid / 本次出口带回去：worker 换 d + 换代理重试时直接复用 openid
             return jsonify({'success': False,
                             'message': '发码失败: ' + str(msg)[:150],
                             'data': {'openid_full': openid, 'proxy': pinned_proxy,
                                      'device_id': dev_id}}), 400
 
+        # 2026-12-21：把真实出口 IP 随暂存一起落盘（明细/平台账号 exit_ip 来源）
+        _exit_ip = utils.get_proxy_exit((pinned_proxy or '').split('//')[-1]) or ''
         # 暂存 openid/token/d 供 wx_bind 阶段用（15 分钟 TTL，覆盖等短信时长）
         st_key = CREDENTIALS_KEY_TMPL.format(merchant_id=merchant_id) + ':wxbind:' + phone
         try:
             _cap_redis.hset(st_key, mapping={
                 'openid': openid, 'token': token, 'd': d,
                 'device_id': dev_id or '', 'proxy_url': pinned_proxy or '',
+                'exit_ip': _exit_ip,
                 'province': province or '', 'city': city or '',
             })
             _cap_redis.expire(st_key, 900)
@@ -1041,6 +1071,11 @@ def login_wx_bind():
         lm.record_check('valid')
         unfreeze_login(phone)
         _cap_redis.delete(_status_key(phone))
+        # 2026-12-21：真实出口 IP 写进凭据（worker 成功上报明细时读它），再清暂存
+        try:
+            lm._update_credential({'exit_ip': (st.get('exit_ip') or '')})
+        except Exception:
+            pass
         _cap_redis.delete(st_key)   # 绑定完成，清暂存
         app.logger.info(f'[wx_bind] {phone} OK meddy={meddy_id} newUser={new_user} sid={sid[:12]}…')
         return jsonify({'success': True, 'data': {
