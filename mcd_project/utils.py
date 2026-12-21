@@ -439,12 +439,18 @@ def select_proxy_route(route: Dict, province: Optional[str], city: Optional[str]
     """
     province = (province or '').strip()
     city = (city or '').strip()
+    # 城市名归一（2026-12-21）：任务城市填「中山市」也要命中字典里的「中山」。
+    # 先按原名匹配，未命中再去掉「市」后缀试一次；两种写法都兼容，不影响已有配置。
     full_key = f'{province}|{city}' if city else province
+    keys = [full_key]
+    if city.endswith('市') and len(city) > 2:
+        keys.append(f'{province}|{city[:-1]}')
     overrides = route.get('overrides') or {}
     default = route.get('default') or {}
 
-    if full_key and overrides.get(full_key):
-        return overrides[full_key], 'override:city', ''
+    for k in keys:
+        if k and overrides.get(k):
+            return overrides[k], 'override:city', ''
     if province and overrides.get(province):
         return overrides[province], 'override:province', ''
 
@@ -453,10 +459,11 @@ def select_proxy_route(route: Dict, province: Optional[str], city: Optional[str]
     # 否则这类配置会被兜底顶掉、等于没配。
     if not region_map and default.get('url'):
         return default, 'default', ''
-    if full_key and region_map.get(full_key):
-        # 没传城市时 full_key 就是省，不能标成 city（池 key / 日志都会错，也影响无货回退判断）
-        hit_level = 'default:city' if city else 'default:province'
-        return _route_entry_from_map(default, region_map[full_key]), hit_level, ''
+    for k in keys:
+        if k and region_map.get(k):
+            # 没传城市时 full_key 就是省，不能标成 city（池 key / 日志都会错，也影响无货回退判断）
+            hit_level = 'default:city' if city else 'default:province'
+            return _route_entry_from_map(default, region_map[k]), hit_level, ''
     if province and region_map.get(province):
         return _route_entry_from_map(default, region_map[province]), 'default:province', ''
 
