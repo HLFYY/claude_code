@@ -526,6 +526,9 @@ def login_send_code():
             from mcd_api import set_active_d, generate_token
             from d_farm import fetch_d as _fetch_d
             _lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+            # 「D与账号一致」：取代理时时长参数自动提升至 10 分钟（不改用户保存的配置）
+            if bool(data.get('d_account_same')):
+                _lm.same_ip_min_sess = 10
             eff_province, eff_city = _lm.apply_location(province, city)
             # 707053 重试（2026-12-14 老板定）：数美判的是「这个出口 IP + 这只 d」，
             # 换 d 不够，必须连出口代理一起换。worker 第二次起带 retry/avoid_proxy 进来：
@@ -693,7 +696,7 @@ def login_verify():
         return jsonify({'success': False, 'message': message}), 400
 
 def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
-                      retry_n=0, avoid_proxy=''):
+                      retry_n=0, avoid_proxy='', same_ip=False):
     """复用同一个授权身份 给另一个手机号发码（2026-12-06）。
 
     背景：一次取码花 0.3 积分，换来的 openid 是「这个授权」的身份，与手机号无关。
@@ -721,6 +724,8 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
     try:
         from mcd_api import set_active_d
         lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+        if same_ip:
+            lm.same_ip_min_sess = 10
         lm.load_credentials()
         lm.apply_location(province, city)
         lm.d, lm.token = '', token   # 授权链路只临时用 d 发码，凭证不留 d
@@ -834,12 +839,16 @@ def login_wx_prepare():
     if reuse_openid:
         return _wx_prepare_reuse(phone, reuse_openid, city, province, merchant_id, proxy_source,
                                  retry_n=int(data.get('retry') or 0),
-                                 avoid_proxy=str(data.get('avoid_proxy') or '').strip())
+                                 avoid_proxy=str(data.get('avoid_proxy') or '').strip(),
+                                 same_ip=bool(data.get('d_account_same')))
     if not phone or not wx_code:
         return jsonify({'success': False, 'message': '缺少 phone 或 wx_code'}), 400
     try:
         from mcd_api import generate_token, set_active_d
         lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+        # 「D与账号一致」：取代理时时长参数自动提升至 10 分钟（不改用户保存的配置）
+        if bool(data.get('d_account_same')):
+            lm.same_ip_min_sess = 10
         lm.load_credentials()
         lm.apply_location(province, city)
 

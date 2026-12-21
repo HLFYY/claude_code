@@ -449,7 +449,8 @@ class LoginManager:
         if PROXY_MODE == 'always_short':
             from utils import get_short_proxy
             _d = get_short_proxy(self.city, province=self.province, source=self.proxy_source,
-                                 merchant_id=self.merchant_id, as_dict=True, force_new=force_new)
+                                 merchant_id=self.merchant_id, as_dict=True, force_new=force_new,
+                                 min_sess=getattr(self, 'same_ip_min_sess', 0))
             self._set_proxy_meta(_d, self.city)
             return _d
 
@@ -472,7 +473,8 @@ class LoginManager:
                 # 未登录 → 短效代理(白名单 ip:port)
                 from utils import get_short_proxy
                 _d = get_short_proxy(self.city, province=self.province, source=self.proxy_source,
-                                     merchant_id=self.merchant_id, as_dict=True, force_new=force_new)
+                                     merchant_id=self.merchant_id, as_dict=True, force_new=force_new,
+                                     min_sess=getattr(self, 'same_ip_min_sess', 0))
                 self._set_proxy_meta(_d, self.city)
                 return _d
 

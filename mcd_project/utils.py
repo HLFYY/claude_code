@@ -632,6 +632,40 @@ def _apply_region_params(url, province, city):
         return url
 
 
+def _apply_min_sess(url: str, minutes: int) -> str:
+    """「D与账号一致」（2026-12-21 老板定）：注册链路取代理时把时长参数自动提升到 minutes。
+
+    只改本次提取用的 URL，不动用户保存的配置——代理配置和下单共用，不要求用户来回改。
+    星宇 sessmin / 站大爷·神龙 timespan / expire_minutes：已有参数且偏小就提升；
+    星宇缺参补 sessmin，站大爷/神龙缺参补 timespan；其它平台不认识的参数不动。
+    """
+    from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+    try:
+        if not minutes or minutes <= 0:
+            return url
+        parts = urlparse(url)
+        params = {k: v[0] for k, v in parse_qs(parts.query).items()}
+        host = (parts.hostname or '').lower()
+        keys = [k for k in ('sessmin', 'timespan', 'expire_minutes') if k in params]
+        if keys:
+            for k in keys:
+                try:
+                    cur = int(params[k])
+                except Exception:
+                    cur = 0
+                if cur < minutes:
+                    params[k] = str(minutes)
+        elif 'xingyuip' in host:
+            params['sessmin'] = str(minutes)
+        elif 'shenlongip' in host or 'zdtps' in host or 'zdaye' in host:
+            params['timespan'] = str(minutes)
+        else:
+            return url
+        return urlunparse(parts._replace(query=urlencode(params)))
+    except Exception:
+        return url
+
+
 def _force_format(url: str, fmt: str) -> str:
     """把 URL 查询串里的 format 改成指定格式（星宇 json 才有 real_ip）。"""
     from urllib.parse import urlparse, urlencode, urlunparse
@@ -1381,6 +1415,7 @@ def get_short_proxy(
     as_dict: bool = False,
     ttl: Optional[int] = None,
     expire: Optional[int] = None,
+    min_sess: int = 0,
 ) -> Optional[Union[str, Dict[str, str]]]:
     """
     取【一个】短效代理。核心：Redis 池 + 多进程原子轮巡。
@@ -1429,6 +1464,13 @@ def get_short_proxy(
         if route_msg:
             log_info(route_msg)  # 回退全国兜底 / 无配置：都记日志，但不抛错
         if entry:
+            # 「D与账号一致」：把本次提取 URL 的时长参数提升到 min_sess（不改用户保存的配置）
+            if min_sess and min_sess > 0:
+                entry = dict(entry)
+                _old_url = entry.get('url') or ''
+                entry['url'] = _apply_min_sess(_old_url, min_sess)
+                if entry['url'] != _old_url:
+                    log_info(f'⏱ D与账号一致：提取时长参数已提升至 {min_sess} 分钟')
             # source 按平台隔离，池/黑名单/统计都跟着走；loc 带上命中层级避免不同链接串池
             source = f'route:{entry.get("provider") or "default"}'
             _dflt = route.get('default') or {}
@@ -1508,7 +1550,8 @@ def get_short_proxy(
         r = None
 
     # 2) 轮巡复用(RPOPLPUSH 原子轮转，多进程安全；自动跳过黑名单)
-    if r is not None and not force_new:
+    # min_sess（D与账号一致）不走池复用：池里可能是别人提的短时长代理，必须现提保证时长
+    if r is not None and not force_new and not min_sess:
         p = _pool_take()
         if p:
             log_info(f'♻️  轮巡复用 city={area_city} -> {p}')
@@ -1523,7 +1566,7 @@ def get_short_proxy(
             got_lock = bool(r.set(lock_key, '1', nx=True, ex=20))
         except Exception:
             got_lock = False
-        if not got_lock and not force_new:
+        if not got_lock and not force_new and not min_sess:
             # 别的进程正在补池，稍等后再轮巡一次
             time.sleep(1.5)
             p = _pool_take('他进程补池后复用')
@@ -1552,7 +1595,7 @@ def get_short_proxy(
                 back = get_short_proxy(
                     None, province=province, source=source, merchant_id=merchant_id,
                     count=count, force_new=force_new, as_dict=as_dict,
-                    ttl=ttl, expire=expire)
+                    ttl=ttl, expire=expire, min_sess=min_sess)
                 if back:
                     log_info(f'✅ 已回退省级拿到代理 city={city} -> {_as_ip_port(back if isinstance(back, str) else (back.get("http") or ""))}')
                     return back
