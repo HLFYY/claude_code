@@ -564,6 +564,9 @@ def _parse_route_proxy_response(text: str, fmt: str = 'txt') -> List[str]:
                     # 星宇 json 带真实出口：网关(218.93.x/南京) ≠ 出口，缓存供回传排查
                     if node.get('real_ip'):
                         remember_proxy_exit(_as_ip_port(p), str(node.get('real_ip')).strip())
+                    # 站大爷 json 带 out_ip（真实出口）与 adr（出口城市），网关 ip 只是接入地址
+                    if node.get('out_ip'):
+                        remember_proxy_exit(_as_ip_port(p), str(node.get('out_ip')).strip())
             for v in node.values():
                 if isinstance(v, (dict, list)):
                     out.extend(collect(v))
@@ -685,6 +688,18 @@ def _force_format(url: str, fmt: str) -> str:
         return url
 
 
+def _force_type(url: str, value: str) -> str:
+    """把 URL 查询串里的 type 改成指定值（站大爷 type=2 才回 out_ip）。"""
+    from urllib.parse import urlparse, urlencode, urlunparse
+    try:
+        parts = urlparse(url)
+        params = {k: v[0] for k, v in parse_qs(parts.query).items()}
+        params["type"] = value
+        return urlunparse(parts._replace(query=urlencode(params)))
+    except Exception:
+        return url
+
+
 def _extract_by_final_url(entry, count=1, timeout=12,
                           province=None, city=None):
     # v2 直通：GET 路由表里那条【最终 URL】，解析线路。
@@ -701,6 +716,11 @@ def _extract_by_final_url(entry, count=1, timeout=12,
     if 'xingyuip' in url.lower():
         fmt = 'json'
         url = _force_format(url, 'json')
+    # 站大爷：type=1 只回 "ip:port" 文本，拿不到 out_ip（真实出口）；type=2 才带 out_ip/adr。
+    # 同一次提取只换输出格式，不额外扣费；解析失败会自动回落文本解析。
+    if 'zdtps' in url.lower():
+        fmt = 'json'
+        url = _force_type(url, '2')
     try:
         r = requests.get(url, proxies={'http': None, 'https': None}, timeout=timeout)
         text = r.text or ''
