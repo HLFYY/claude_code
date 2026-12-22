@@ -142,6 +142,19 @@ WX_OPENID_REUSE_MAX = 3
 # 复用状态有效期（2026-12-07 老板定：20 分钟）：接码平台号池差，经常十几分钟才放一个号，
 # 原来 15 分钟不够用，两次取号间隔一超就失效、白花一次取码费。
 WX_OPENID_REUSE_TTL = int(os.getenv('WX_OPENID_REUSE_TTL', '1200'))
+# 「D与账号一致」现造 D 后必须等老化再发码：实测出生 30 秒内必挂 707053，
+# 60 秒起正常，这里按 D 池同一口径留到 90 秒稳一点；提取代理时已把时长提到 10 分钟。
+D_SAME_MIN_AGE = int(os.getenv('MCD_D_SAME_MIN_AGE', '90'))
+
+
+def _wait_d_age(created_at, phone=''):
+    """等 D 出生满 D_SAME_MIN_AGE 秒；created_at=0 表示用熟 D，不等。"""
+    if not created_at or D_SAME_MIN_AGE <= 0:
+        return
+    remain = D_SAME_MIN_AGE - (time.time() - created_at)
+    if remain > 0:
+        app.logger.info(f'[wx_prepare] {phone} 等新造 D 老化 {remain:.1f}s（阈值 {D_SAME_MIN_AGE}s）')
+        time.sleep(remain)
 
 # ========== 验证码(滑块)登录队列/冻结 ==========
 _cap_redis = make_redis()  # 带超时/重试/keepalive
@@ -734,60 +747,80 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
                 set_active_d(d)
             except Exception:
                 pass
-        # 复用同一条代理（这个 d 就是用这条代理造的），没有才自取。
-        # 707053 重试时（retry_n>0）不能再用那条被判异常的出口，换一条新的。
+        # 2026-12-22：「D与账号一致」换号复用时不能沿用上一个号那条代理和 D，
+        # 每个号都必须现取新出口、现造新 D；707053 重试也同理。
+        _need_new_d = bool(same_ip or retry_n > 0)
         _pin = (st_open.get('proxy_url') or '').strip()
-        if retry_n > 0 or (avoid_proxy and _pin == avoid_proxy):
+        if _need_new_d or (avoid_proxy and _pin == avoid_proxy):
             _pin = ''
             lm.proxy_url = ''
-        if _pin:
-            proxies = {'http': _pin, 'https': _pin}
-        else:
-            _pxy = lm.get_login_proxy(is_send_code=True, force_new=(retry_n > 0))
-            _u = (_pxy or {}).get('http') or (_pxy or {}).get('https') or ''
-            if _u and not _u.startswith('http'):
-                _u = 'http://' + _u
-            _pin = _u
-            proxies = {'http': _u, 'https': _u} if _u else lm._get_proxy_dict()
-        # 707053 重试：d 也要换（原来那只已经跟被判异常的出口绑在一起），用新出口现造一只
+        proxies = {}
+        if not _need_new_d:
+            if _pin:
+                proxies = {'http': _pin, 'https': _pin}
+            else:
+                _pxy = lm.get_login_proxy(is_send_code=True, force_new=(retry_n > 0))
+                _u = (_pxy or {}).get('http') or (_pxy or {}).get('https') or ''
+                if _u and not _u.startswith('http'):
+                    _u = 'http://' + _u
+                _pin = _u
+                proxies = {'http': _u, 'https': _u} if _u else lm._get_proxy_dict()
         _device_id = st_open.get('device_id', '') or ''
-        if retry_n > 0:
-            # 重试造 d：这条出口造不出来（农场拿它连不上/被拒）就再换一条，最多 3 条，
-            # 别因为一条死代理把一个号判死。
+        _d_created_at = 0.0
+        if _need_new_d:
+            # 新出口 + 新 D；出口造不出来/城市不符/已被占用就再换，最多 3 条。
             from d_farm import fetch_d as _fetch_d
             _ok_d = False
             _last = ''
             for _k in range(1, 4):
-                if _k > 1:
-                    _pxy2 = lm.get_login_proxy(is_send_code=True, force_new=True)
-                    _u2 = (_pxy2 or {}).get('http') or (_pxy2 or {}).get('https') or ''
-                    if _u2 and not _u2.startswith('http'):
-                        _u2 = 'http://' + _u2
-                    _pin = _u2
-                    proxies = {'http': _pin, 'https': _pin} if _pin else lm._get_proxy_dict()
+                _pxy2 = lm.get_login_proxy(is_send_code=True, force_new=True)
+                _u2 = (_pxy2 or {}).get('http') or (_pxy2 or {}).get('https') or ''
+                if _u2 and not _u2.startswith('http'):
+                    _u2 = 'http://' + _u2
+                _pin = _u2
+                proxies = {'http': _pin, 'https': _pin} if _pin else lm._get_proxy_dict()
                 if not _pin:
                     _last = '取不到代理'
                     continue
+                if avoid_proxy and _pin == avoid_proxy:
+                    app.logger.info(f'[wx_prepare] {phone} 复用发码取到刚失败的同一个出口 {_pin}，换下一个')
+                    continue
+                _exit = utils.get_proxy_exit(_pin.split('//')[-1]) or utils.probe_exit_ip(_pin)
+                if _exit:
+                    utils.remember_proxy_exit(_pin.split('//')[-1], _exit)
+                    if not utils.exit_city_ok(_exit, city, province):
+                        app.logger.info(f'[wx_prepare] {phone} 复用发码出口 {_exit} 城市不符，换下一个')
+                        continue
+                    if not utils.reg_exit_try_use(_exit):
+                        app.logger.info(f'[wx_prepare] {phone} 复用发码出口 {_exit} 已被占用，换下一个')
+                        continue
                 try:
                     _dev = _fetch_d('' if D_NO_PROXY else _pin, retries=1)
                     d = _dev['d']
                     _device_id = str(_dev.get('device_id') or '')
+                    _d_created_at = time.time()
                     try:
                         set_active_d(d)
                     except Exception:
                         pass
-                    app.logger.info(f'[wx_prepare] {phone} 复用发码，重试造新 d={d[:14]}… proxy={_pin}（{_k}/3）')
+                    _tag = '换号新造' if same_ip else '重试造新'
+                    app.logger.info(f'[wx_prepare] {phone} 复用发码，{_tag} d={d[:14]}… proxy={_pin}（{_k}/3）')
                     _ok_d = True
                     break
                 except Exception as e:
                     _last = str(e)[:120]
-                    app.logger.warning(f'[wx_prepare] {phone} 重试造 D 第 {_k}/3 次失败（{_pin}）：{_last}')
+                    app.logger.warning(f'[wx_prepare] {phone} 复用造 D 第 {_k}/3 次失败（{_pin}）：{_last}')
             if not _ok_d:
-                return jsonify({'success': False, 'message': '重试造 D 失败（已换 3 条出口）：' + _last,
+                return jsonify({'success': False, 'message': '复用造 D 失败（已换 3 条出口）：' + _last,
                                 'data': {'proxy': _pin}}), 502
+        _wait_d_age(_d_created_at, phone)
         ok, msg = mcd_api.send_verification_code(phone, token, proxies=proxies, d=d)
         if not ok:
             app.logger.error(f'[wx_prepare] {phone} 复用发码失败: {msg}')
+            try:
+                utils.reg_exit_release(utils.get_proxy_exit((_pin or '').split('//')[-1]))
+            except Exception:
+                pass
             return jsonify({'success': False, 'message': '发码失败: ' + str(msg)[:150],
                             'data': {'openid_full': openid, 'proxy': _pin}}), 400
         st_key = CREDENTIALS_KEY_TMPL.format(merchant_id=merchant_id) + ':wxbind:' + phone
@@ -797,6 +830,13 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
             'proxy_url': _pin,
             'province': province or '', 'city': city or ''})
         _cap_redis.expire(st_key, 900)
+        # 把本次新代理/新 D 回写授权身份，避免下一个号复用旧 combos。
+        try:
+            _cap_redis.hset(okey, mapping={
+                'token': token, 'd': d, 'device_id': _device_id or '',
+                'proxy_url': _pin or '', 'province': province or '', 'city': city or ''})
+        except Exception as e:
+            app.logger.warning(f'[wx_prepare] {phone} 复用后回写 openid 状态失败(忽略): {e}')
         _cap_redis.hincrby(okey, 'used', 1)
         _cap_redis.expire(okey, WX_OPENID_REUSE_TTL)
         app.logger.info(f'[wx_prepare] {phone} 复用 openid used={used + 1} OK d={"有" if d else "无"}')
@@ -859,6 +899,7 @@ def login_wx_prepare():
         token = ''
         dev_id = ''        # 农场现造时带回来的 deviceId（只作流水/排查用，不进设备池）
         pinned_proxy = ''  # 本次钉住的出口代理（造 d / 发码 / 绑定 / 假启动同一条）
+        _d_created_at = 0.0
         if custom_d:
             # 兼容老任务：手填 D 仍然直接用（不再有新入口）
             if len(custom_d) < 60:
@@ -907,6 +948,7 @@ def login_wx_prepare():
                     _dev = _fetch_d('' if D_NO_PROXY else _u, retries=1)
                     d = _dev['d']
                     dev_id = str(_dev.get('device_id') or '')
+                    _d_created_at = time.time()
                     pinned_proxy = _u
                     lm.proxy_url = _u
                     app.logger.info(f'[wx_prepare] {phone} 现造 d ok={d[:14]}… device_id={dev_id[:10]} '
@@ -965,6 +1007,9 @@ def login_wx_prepare():
             _cap_redis.expire(WX_OPENID_KEY.format(openid=openid), WX_OPENID_REUSE_TTL)
         except Exception as e:
             app.logger.warning(f'[wx_prepare] {phone} 提前暂存 openid 失败(忽略): {e}')
+
+        # 新造的 D 必须老化满 D_SAME_MIN_AGE 秒再发码，否则数美 707053（见常量注释）。
+        _wait_d_age(_d_created_at, phone)
 
         # 阶段1b：sms/send 发码（tel 加密），与授权登录同一个 token/d
         ok, msg = mcd_api.send_verification_code(phone, token, proxies=proxies, d=d)
