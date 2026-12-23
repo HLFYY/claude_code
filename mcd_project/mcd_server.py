@@ -1300,10 +1300,12 @@ def login_status():
     # 加载凭证
     token, sid, meddy_id = login_manager.load_credentials()
     login_manager.apply_location(province, city)  # 定生效省/市 + 未绑定则绑定
-    if sid and not token:
+    # iOS 账号：只有 sid（无 token，签名时 token 以空串入签），跳过安卓的 ensure_token 激活
+    _is_ios = getattr(login_manager, 'protocol', '') == 'ios'
+    if sid and not token and not _is_ios:
         token = login_manager.ensure_token()  # 只有 sid 无 token → 自动生成+激活+绑定
 
-    if not (token and sid):
+    if not (sid and (token or _is_ios)):
         app.logger.info(f"[login_status] 未找到登录凭证: phone={phone}")
         return jsonify({
             'success': True,
@@ -1641,14 +1643,15 @@ def universal_mcd_api(function_name):
     # 真机 80/80 请求都带账号级 meddyid；不参与签名，从凭证注入到当前请求上下文
     mcd_api.set_active_meddy(meddy_id_from_redis)
     login_manager.apply_location(province, city)  # 定生效省/市 + 未绑定则绑定(取代理按此省市)
-    if sid and not token:
-        token = login_manager.ensure_token()  # 只有 sid 无 token → 自动生成+激活+绑定
+    _is_ios = getattr(login_manager, 'protocol', '') == 'ios'
+    if sid and not token and not _is_ios:
+        token = login_manager.ensure_token()  # 只有 sid 无 token → 自动生成+激活+绑定（iOS 允许空 token）
 
-    if not (token and sid):
+    if not (sid and (token or _is_ios)):
         return jsonify({'success': False, 'message': f'手机号 {phone} 未登录'}), 401
 
-    # 确保 token/sid 在参数中
-    params['token'] = token
+    # 确保 token/sid 在参数中（iOS 允许空 token）
+    params['token'] = token or ''
     params['sid'] = sid
     # 检查目标函数是否支持 proxies 和 mcd_id参数
     func = getattr(mcd_api, function_name)

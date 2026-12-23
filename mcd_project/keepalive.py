@@ -314,9 +314,15 @@ def fake_launch(token, sid, d='', city='', province='', store_code='', city_code
         'lat': lat, 'lng': lng, 'um_token': UMENG_DEVICE_TOKEN,
     }
 
+    # contextvar 不跨线程传播：主线程捕获当前账号协议，子线程 executor 里重新 set，
+    # 否则 iOS 账号在 run_mimic 的线程池里会掉回安卓签名（全部 401）。
+    _proto = mcd_api.get_active_protocol() if hasattr(mcd_api, 'get_active_protocol') else ''
+
     def _executor(label, fn_name, kwargs):
         t0 = time.time()
         try:
+            if hasattr(mcd_api, 'set_active_protocol'):
+                mcd_api.set_active_protocol(_proto)
             func = getattr(mcd_api, fn_name)
             ok, _data, msg = func(token, sid, proxies=proxies, **kwargs)
             return bool(ok), (str(msg)[:50] if not ok else '')
@@ -589,7 +595,8 @@ def launch_account(phone, merchant_id, city='', province='', proxies=None):
     sid = str(getattr(mgr, 'sid', '') or '')
     _meddy = str(getattr(mgr, 'meddy_id', '') or '')
     d = str(cred.get('d') or '') or (mgr.d or '')
-    if not (token and sid):
+    # iOS 账号可以只有 sid（无 token，签名时 token 以空串入签）；安卓仍要求 token+sid
+    if not (sid and (token or getattr(mgr, 'protocol', '') == 'ios')):
         return {'phone': phone, 'merchant_id': merchant_id, 'city': city,
                 'province': province, 'ok': 0, 'total': 0,
                 'detail': '缺少 token 或 sid（凭据未写入）', 'elapsed': 0}

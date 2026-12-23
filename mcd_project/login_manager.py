@@ -30,6 +30,7 @@ from mcd_api import (
     set_active_d,
     set_active_tid,
     set_active_meddy,
+    set_active_protocol,
     API2_BASE
 )
 from exceptions import (
@@ -817,6 +818,7 @@ class LoginManager:
             src_keep = self.cred_source or _old_row.get('source', '') or ''
             px_keep = self.proxy_url or _old_row.get('proxy_url', '') or ''
             self.proxy_url = px_keep
+            proto_keep = getattr(self, 'protocol', '') or _old_row.get('protocol', '') or ''
             # token/sid/meddy 传入 None/空 = "不改,保留原值"(禁止把已登录凭证的 token/sid 清空)
             token = token if token else _old_row.get('token')
             sid = sid if sid else _old_row.get('sid')
@@ -846,6 +848,7 @@ class LoginManager:
                 'vip_status': vip_st_keep,
                 'source': src_keep,
                 'proxy_url': px_keep,
+                'protocol': proto_keep,
                 'saved_at': datetime.now().isoformat()
             }
             try:
@@ -879,6 +882,7 @@ class LoginManager:
             vip_st_keep = self.vip_status or _old_row.get('vip_status', '') or ''
             px_keep = self.proxy_url or _old_row.get('proxy_url', '') or ''
             self.proxy_url = px_keep
+            proto_keep = getattr(self, 'protocol', '') or _old_row.get('protocol', '') or ''
             # token/sid/meddy 传入 None/空 = "不改,保留原值"(禁止把已登录凭证的 token/sid 清空)
             token = token if token else _old_row.get('token')
             sid = sid if sid else _old_row.get('sid')
@@ -904,6 +908,7 @@ class LoginManager:
                 'vip_time': vip_at_keep,
                 'vip_status': vip_st_keep,
                 'proxy_url': px_keep,
+                'protocol': proto_keep,
                 'saved_at': datetime.now().isoformat()
             }
 
@@ -957,8 +962,10 @@ class LoginManager:
         self.vip_time = ''
         self.vip_status = ''
         self.refresh_token = ''
+        self.protocol = ''
         set_active_d('')  # 先重置，避免同 worker 上个账号的 d 残留
         set_active_tid('')
+        set_active_protocol('')  # 重置协议档，避免同 worker 上个 iOS 账号的协议残留
         if self.use_redis:
             # Redis 存储
             try:
@@ -989,6 +996,8 @@ class LoginManager:
                 self.vip_time = cred.get('vip_time', '') or ''
                 self.vip_status = cred.get('vip_status', '') or ''
                 self.proxy_url = cred.get('proxy_url', '') or ''
+                self.protocol = (cred.get('protocol', '') or '').strip().lower()
+                set_active_protocol(self.protocol)  # 账号协议档：'ios' 走 iOS 签名，空/android 走默认安卓
                 set_active_d(self.d)  # 设为当前请求使用的 d
                 set_active_tid(self.tid)
                 set_active_meddy(meddy_id)   # 真机 80/80 带账号级 meddyid
@@ -1034,6 +1043,8 @@ class LoginManager:
                 self.vip_time = cred.get('vip_time', '') or ''
                 self.vip_status = cred.get('vip_status', '') or ''
                 self.proxy_url = cred.get('proxy_url', '') or ''
+                self.protocol = (cred.get('protocol', '') or '').strip().lower()
+                set_active_protocol(self.protocol)  # 账号协议档：'ios' 走 iOS 签名，空/android 走默认安卓
                 set_active_d(self.d)  # 设为当前请求使用的 d
                 set_active_tid(self.tid)
                 set_active_meddy(meddy_id)   # 真机 80/80 带账号级 meddyid
@@ -1101,7 +1112,8 @@ class LoginManager:
             AuthenticationError: 认证失败（凭证失效）
             ServerError: 服务器错误（已重试失败）
         """
-        if not self.token or not self.sid:
+        # iOS 账号只有 sid（无 token，签名时 token 以空串入签）；安卓仍要求 token+sid
+        if not self.sid or (not self.token and getattr(self, 'protocol', '') != 'ios'):
             return False, None
 
         path = '/bff/member/user/portal/info'

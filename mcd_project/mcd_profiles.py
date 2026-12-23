@@ -65,9 +65,15 @@ class ClientProfile:
     ta_app_id: str = field(default='', repr=False)
     ta_sid: str = field(default='', repr=False)
     ta_sk: str = field(default='', repr=False)
+    # 协议族：android（默认）/ ios（走 iOS 7.0.47.1 签名档，见 IOS_PROFILE）
+    protocol: str = 'android'
+    routing_id: str = '17'
+    user_agent_override: str = ''
 
     @property
     def user_agent(self):
+        if self.user_agent_override:
+            return self.user_agent_override
         return f'mcdonald_Android/{self.version} (Android)'
 
 
@@ -112,3 +118,20 @@ def get_client_profile(version=None):
     if selected not in CLIENT_PROFILES:
         raise ValueError(f'未配置客户端版本 {selected!r} 的 SecBox 密钥，禁止回退混用')
     return CLIENT_PROFILES[selected]
+
+
+# iOS 客户端 profile（7.0.47.1，2026-12-22 实测签名通过）。
+# 与安卓差异：签名头 7 个无 p、ct=101、routingid=28、UA=McdApp (iOS)、独立 ak/sk、aes_key 未知。
+# 仅在凭证带 protocol='ios' 时启用（按请求 contextvar 切换），不影响安卓默认路径。
+IOS_PROFILE = ClientProfile(
+    version='7.0.47.1',
+    aes_key='',
+    v4ak='vVHParNB3b3TjDDzlTsK',
+    v4sk='d23znAgOzI6W38RLP7DAatYseadqyPOPDHbu4ykg',
+    platform='',
+    client_type='101',
+    api_base='https://api2.mcd.cn',
+    protocol='ios',
+    routing_id='28',
+    user_agent_override='McdApp (iOS)',
+)

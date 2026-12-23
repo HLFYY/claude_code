@@ -29,7 +29,7 @@ from Crypto.Util.Padding import pad
 # 导入配置
 from config import PROXY_REQUEST_TIMEOUT
 from utils import log_info, maybe_async_whitelist_refresh
-from mcd_profiles import get_client_profile
+from mcd_profiles import get_client_profile, IOS_PROFILE
 
 # v5 RPC 客户端（可选）
 try:
@@ -56,6 +56,8 @@ ALGORITHM = 'hmac-sha256'
 # 真机抓包 2026-11-23：80 条 api2 业务请求 routingid 全部为 '17'
 ROUTING_ID = '17'
 SIGNED_HEADERS = ['ct', 'language', 'p', 'sid', 'sv', 'token', 'v', 'x-mcd-gw-v']
+# iOS 签名头：7 个，没有 p（2026-12-22 实测）
+IOS_SIGNED_HEADERS = ['ct', 'language', 'sid', 'sv', 'token', 'v', 'x-mcd-gw-v']
 
 # API 端点
 API_BASE = CLIENT_PROFILE.api_base
@@ -149,6 +151,23 @@ _active_d = contextvars.ContextVar('active_d', default='')
 _active_tid = contextvars.ContextVar('active_tid', default='')
 # 当前请求的 meddyId（账号级，真机 80/80 请求都带同一个值；从凭证加载后设置）
 _active_meddy = contextvars.ContextVar('active_meddy', default='')
+# 当前请求的客户端协议（''/android=默认安卓 7.0.45.1；ios=iOS 7.0.47.1，见 IOS_PROFILE）
+_active_protocol = contextvars.ContextVar('active_protocol', default='')
+
+
+def set_active_protocol(protocol):
+    """按账号切换签名协议档；空/android=默认安卓，ios=使用 IOS_PROFILE。"""
+    _active_protocol.set((protocol or '').strip().lower())
+
+
+def get_active_protocol():
+    """当前线程/上下文生效的协议档（'' 或 'ios'）。线程池 worker 需显式 set。"""
+    return _active_protocol.get()
+
+
+def _active_client_profile():
+    """当前请求实际使用的客户端 profile（默认安卓，protocol=ios 时切 iOS）。"""
+    return IOS_PROFILE if _active_protocol.get() == 'ios' else CLIENT_PROFILE
 
 
 def set_active_meddy(meddy_id):
@@ -304,7 +323,8 @@ def aes_encrypt(plaintext, key):
     return encrypted.hex()
 
 
-def generate_authorization(method, path, query_string, headers, date, sign_key):
+def generate_authorization(method, path, query_string, headers, date, sign_key,
+                           signed_headers=None, v4ak=None):
     """
     生成 Authorization 签名头
 
@@ -328,9 +348,12 @@ def generate_authorization(method, path, query_string, headers, date, sign_key):
     if not sign_key:
         raise ValueError("V4SK 未设置！需要从 SO 库中提取")
 
+    signed_headers = signed_headers or SIGNED_HEADERS
+    v4ak = v4ak or V4AK
+
     # 构建规范化请求头（key:value 格式，用 \n 连接）
     canonical_headers_list = []
-    for k in SIGNED_HEADERS:
+    for k in signed_headers:
         value = headers.get(k, '')
         canonical_headers_list.append(f"{k}:{value}")
     canonical_headers = '\n'.join(canonical_headers_list)
@@ -340,7 +363,7 @@ def generate_authorization(method, path, query_string, headers, date, sign_key):
         method.upper(),
         path,
         query_string if query_string else '',
-        V4AK,
+        v4ak,
         date,
         canonical_headers,
         ''  # 重要：最后有一个空行
@@ -356,8 +379,8 @@ def generate_authorization(method, path, query_string, headers, date, sign_key):
     ).decode('ascii')
 
     # 组装完整的 authorization
-    signed_headers_str = ';'.join(SIGNED_HEADERS)
-    return f"{AUTH_VERSION}#{V4AK}#{signature}#{ALGORITHM}#{date}#{signed_headers_str}"
+    signed_headers_str = ';'.join(signed_headers)
+    return f"{AUTH_VERSION}#{v4ak}#{signature}#{ALGORITHM}#{date}#{signed_headers_str}"
 
 
 def generate_x_hmac_digest(body, sign_key):
@@ -408,17 +431,22 @@ def build_headers(token, sid='', body=None, method='GET', path='/', query_params
     # 生成 GMT 时间
     date = formatdate(timeval=None, localtime=False, usegmt=True)
 
-    # 基础请求头
+    profile = _active_client_profile()
+    is_ios = getattr(profile, 'protocol', 'android') == 'ios'
+    token = token or ''
+
+    # 基础请求头（iOS 无 p 头）
     headers = {
-        'ct': CLIENT_PROFILE.client_type,
+        'ct': profile.client_type,
         'language': 'cn',
-        'p': CLIENT_PROFILE.platform,
         'sid': sid,
         'sv': 'v4',
         'token': token,
-        'v': CLIENT_PROFILE.version,
+        'v': profile.version,
         'x-mcd-gw-v': '1',
     }
+    if not is_ios:
+        headers['p'] = profile.platform
 
     # 构建查询字符串（按字母顺序排序）
     query_string = ''
@@ -426,12 +454,14 @@ def build_headers(token, sid='', body=None, method='GET', path='/', query_params
         sorted_params = sorted(query_params.items())
         query_string = '&'.join([f"{k}={quote(str(v), 'utf-8')}" for k, v in sorted_params])
 
-    # 生成 authorization
-    authorization = generate_authorization(method, path, query_string, headers, date, V4SK)
+    # 生成 authorization（iOS 签名头 7 个无 p、独立 ak/sk）
+    signed_headers = IOS_SIGNED_HEADERS if is_ios else SIGNED_HEADERS
+    authorization = generate_authorization(method, path, query_string, headers, date,
+                                           profile.v4sk, signed_headers, profile.v4ak)
 
     # 生成 x-hmac-digest
     body_str = body if body else ''
-    x_hmac_digest = generate_x_hmac_digest(body_str, V4SK)
+    x_hmac_digest = generate_x_hmac_digest(body_str, profile.v4sk)
 
     # 未显式传 d 时，用当前请求设置的 d（LoginManager 从账号凭证加载后设置）
     d = d or _active_d.get()
@@ -451,10 +481,9 @@ def build_headers(token, sid='', body=None, method='GET', path='/', query_params
     # 返回完整请求头
     result = {
         'Host': urlsplit(API_BASE).netloc,
-        'user-agent': CLIENT_PROFILE.user_agent,
+        'user-agent': profile.user_agent,
         'ct': headers['ct'],
         'language': headers['language'],
-        'p': headers['p'],
         'sid': headers['sid'],
         'sv': headers['sv'],
         'token': headers['token'],
@@ -469,10 +498,13 @@ def build_headers(token, sid='', body=None, method='GET', path='/', query_params
         'nonce': nonce_val,
         # 真机抓包 2026-11-23：routingid 恒为 '17'（80/80），meddyid 为账号级固定值（80/80）。
         # 两者都不参与 HMAC 签名，可直接带上；meddyid 由服务端通用路由从凭证注入。
-        'routingid': ROUTING_ID,
+        # iOS：routingid=28，无 p 头（profile.routing_id / profile.platform）。
+        'routingid': profile.routing_id,
         'meddyid': _active_meddy.get(),
         'Content-Type': 'application/json; charset=UTF-8' if body_str else 'application/json',
     }
+    if not is_ios:
+        result['p'] = headers['p']
     # tid / d 仅在有值时带上（真机登录场景）
     if tid:
         result['tid'] = tid
@@ -1608,7 +1640,7 @@ def submit_order(token, sid, store_code, cart_items, be_type='1', daypart_code=N
     use_v5 = False
     v5_signature = None
 
-    if V5_RPC_AVAILABLE and get_v5_sign_rpc is not None:
+    if V5_RPC_AVAILABLE and get_v5_sign_rpc is not None and _active_protocol.get() != 'ios':
         success, signature, msg = get_v5_sign_rpc(path)
         if success:
             use_v5 = True
@@ -2338,8 +2370,14 @@ def mimic_launch(token, sid, city_code='', store_code='', lat=None, lng=None,
     """
     import mimic_actions
 
+    # contextvar 不跨线程传播（run_mimic 用 ThreadPoolExecutor 发动作）：
+    # 在主线程先捕获当前账号协议，子线程 executor 里重新 set，否则 iOS 账号在
+    # 线程池里会掉回安卓签名（全部 401）。空协议时 set('') 等价于默认安卓，无副作用。
+    _proto = _active_protocol.get()
+
     def _executor(label, fn_name, kwargs):
         try:
+            set_active_protocol(_proto)
             func = globals().get(fn_name)
             if not func:
                 return False, '无此方法:' + fn_name
