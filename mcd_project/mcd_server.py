@@ -156,6 +156,20 @@ def _wait_d_age(created_at, phone=''):
         app.logger.info(f'[wx_prepare] {phone} 等新造 D 老化 {remain:.1f}s（阈值 {D_SAME_MIN_AGE}s）')
         time.sleep(remain)
 
+
+def _d_gen_fail_message(last, tries, candidates, city_mismatch, exit_used, province, city):
+    """还原「未生成 D」的真实原因，避免误报成『生成 D 失败（已试 3 次）』。"""
+    req = city or province or '未指定城市'
+    if tries == 0:
+        if city_mismatch and not exit_used:
+            return f'无可用同城代理：尝试 {candidates} 个代理出口，均城市不符（要求 {req}）'
+        if exit_used and not city_mismatch:
+            return f'无可用代理：尝试 {candidates} 个代理出口，均已被占用'
+        if last:
+            return f'无可用代理（要求 {req}）：{last}'
+        return f'无可用代理（要求 {req}）'
+    return f'生成 D 失败（已试 {tries} 次）：{last or "未知错误"}'
+
 # ========== 验证码(滑块)登录队列/冻结 ==========
 _cap_redis = make_redis()  # 带超时/重试/keepalive
 
@@ -553,6 +567,9 @@ def login_send_code():
             _dev = None
             _last = ''
             _tries = 0
+            _candidates = 0
+            _city_mismatch = 0
+            _exit_used = 0
             for _i in range(1, 8):
                 _pxy = _lm.get_login_proxy(is_send_code=True, force_new=(_i > 1 or _retry_n > 0))
                 _u = (_pxy or {}).get('http') or (_pxy or {}).get('https') or ''
@@ -564,7 +581,9 @@ def login_send_code():
                     continue
                 if not _u.startswith('http'):
                     _u = 'http://' + _u
+                _candidates += 1
                 if _avoid and _u == _avoid:
+                    _last = '取到刚失败的同一个出口'
                     app.logger.info(f"[send_code] {phone} 取到刚失败的同一个出口 {_u}，换下一个")
                     continue
                 # 2026-12-21：一号一出口 IP + 同城锁。出口被占用或城市不符就换代理，不占 D 配额。
@@ -572,9 +591,13 @@ def login_send_code():
                 if _exit:
                     utils.remember_proxy_exit(_u.split('//')[-1], _exit)
                     if not utils.exit_city_ok(_exit, city, province):
+                        _city_mismatch += 1
+                        _last = f'出口 {_exit} 城市不符（要求 {city or province}）'
                         app.logger.info(f"[send_code] {phone} 出口 {_exit} 城市不符，换下一个（要求 {city or province}）")
                         continue
                     if not utils.reg_exit_try_use(_exit):
+                        _exit_used += 1
+                        _last = f'出口 {_exit} 已被占用'
                         app.logger.info(f"[send_code] {phone} 出口 {_exit} 已被占用，换下一个")
                         continue
                 _tries += 1
@@ -589,7 +612,10 @@ def login_send_code():
                     if _tries >= 3:
                         break
             if not _dev:
-                return jsonify({'success': False, 'message': f'生成 D 失败（已试 3 次）：{_last}'}), 502
+                _msg = _d_gen_fail_message(_last, _tries, _candidates, _city_mismatch,
+                                           _exit_used, eff_province, eff_city)
+                app.logger.warning(f"[send_code] {phone} {_msg}")
+                return jsonify({'success': False, 'message': _msg}), 502
             _lm.d = _dev['d']
             _lm.token = generate_token()
             _lm.device_id = str(_dev.get('device_id') or '')[:12]
@@ -920,6 +946,9 @@ def login_wx_prepare():
                 lm.proxy_url = ''
             _last = ''
             _tries = 0
+            _candidates = 0
+            _city_mismatch = 0
+            _exit_used = 0
             for _i in range(1, 8):
                 try:
                     _pxy = lm.get_login_proxy(is_send_code=True, force_new=(_i > 1 or _retry_n > 0))
@@ -931,7 +960,9 @@ def login_wx_prepare():
                         continue
                     if not _u.startswith('http'):
                         _u = 'http://' + _u
+                    _candidates += 1
                     if _avoid and _u == _avoid:
+                        _last = '取到刚失败的同一个出口'
                         app.logger.info(f'[wx_prepare] {phone} 取到刚失败的同一个出口 {_u}，换下一个')
                         continue
                     # 2026-12-21：一号一出口 IP + 同城锁。出口被占用或城市不符就换代理。
@@ -939,9 +970,13 @@ def login_wx_prepare():
                     if _exit:
                         utils.remember_proxy_exit(_u.split('//')[-1], _exit)
                         if not utils.exit_city_ok(_exit, city, province):
+                            _city_mismatch += 1
+                            _last = f'出口 {_exit} 城市不符（要求 {city or province}）'
                             app.logger.info(f'[wx_prepare] {phone} 出口 {_exit} 城市不符，换下一个（要求 {city or province}）')
                             continue
                         if not utils.reg_exit_try_use(_exit):
+                            _exit_used += 1
+                            _last = f'出口 {_exit} 已被占用'
                             app.logger.info(f'[wx_prepare] {phone} 出口 {_exit} 已被占用，换下一个')
                             continue
                     _tries += 1
@@ -961,7 +996,10 @@ def login_wx_prepare():
                         break
                     continue
             if not d:
-                return jsonify({'success': False, 'message': '生成 D 失败（已试 3 次）：' + _last}), 502
+                _msg = _d_gen_fail_message(_last, _tries, _candidates, _city_mismatch,
+                                           _exit_used, province, city)
+                app.logger.warning(f'[wx_prepare] {phone} {_msg}')
+                return jsonify({'success': False, 'message': _msg}), 502
             try:
                 set_active_d(d)
             except Exception:
