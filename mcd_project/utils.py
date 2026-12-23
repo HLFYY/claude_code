@@ -165,7 +165,9 @@ def _resolve_exit_city(exit_ip: str) -> None:
         pass
     info_prov = info_city = ''
     try:
-        resp = requests.get('https://ipinfo.io/%s/json' % exit_ip, timeout=1.5)
+        # 94 上的 requests 没有装 brotli，不声明 identity/gzip 会拿到 br 乱码导致 json 解析失败
+        resp = requests.get('https://ipinfo.io/%s/json' % exit_ip, timeout=1.5,
+                            headers={'Accept-Encoding': 'identity'})
         data = resp.json() if resp.status_code == 200 else {}
         info_prov = _to_cn_region(data.get('region') or '')
         info_city = _to_cn_region(data.get('city') or '')
