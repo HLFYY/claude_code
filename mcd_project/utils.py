@@ -123,42 +123,73 @@ def get_proxy_exit(ip_port: str) -> str:
 # 同步代价只落在"补池那一次提取"（每个池 160 秒才提一次，多 0.2~0.5 秒），换来这一单
 # 每个响应都带城市；解析失败就空着，绝不影响下单。
 _EXIT_CITY_CACHE: Dict[str, tuple] = {}
+_EXIT_PROVINCE_CACHE: Dict[str, tuple] = {}
 _EXIT_CITY_TTL = 1800
+_MUNICIPALITIES = {'北京', '上海', '天津', '重庆'}
+try:
+    _PINYIN_TO_CN = {str(v).lower(): k for k, v in config.REGION_PINYIN.items()}
+except Exception:
+    _PINYIN_TO_CN = {}
+
+
+def _to_cn_region(raw: str) -> str:
+    """把中文或拼音地名统一成不带省/市后缀的中文简称（如 Jiangxi -> 江西）。"""
+    raw = (raw or '').strip()
+    if not raw:
+        return ''
+    if re.search(r'[\u4e00-\u9fff]', raw):
+        return _norm_city_name(raw)
+    key = re.sub(r'[^a-z]', '', raw.lower())
+    return _PINYIN_TO_CN.get(key, '')
 
 
 def _resolve_exit_city(exit_ip: str) -> None:
-    """解析出口 IP 城市（提取代理时同步调一次，总上限 ~3 秒）。
+    """解析出口 IP 的归属省+城市（提取代理时同步调一次，总上限 ~3 秒）。
 
-    两个源依次兜底：ip-api 命中率高但个别 IP 会超时/查不到（12-13 线上 39.155.x 就是空），
-    再补一次 ipinfo。任何异常都吞掉——这只是给日志加个城市名，绝不能影响下单。"""
-    city = ''
+    ip-api 中文城市更细，但部分国内移动 IP 会误标成北京西城区（117.166.x 实测），
+    所以再查一次 ipinfo 校对；省份以 ipinfo（能翻译成中文时）优先，两者省份一致时
+    城市仍用 ip-api 的中文结果。解析失败就空着，绝不阻断注册。"""
+    api_prov = api_city = ''
     try:
         resp = requests.get('http://ip-api.com/json/%s?lang=zh-CN&fields=status,city,regionName'
                             % exit_ip, timeout=2.0)
         data = resp.json() if resp.status_code == 200 else {}
-        _city = (data.get('city') or '').strip()
-        _region = (data.get('regionName') or '').strip()
-        # 直辖市的 city 常是「西城区」这种区县名，取 regionName（北京市→北京）更像人话
-        if _city.endswith(('区', '县')) and _region:
-            city = _region.rstrip('市')
-        else:
-            city = _city or _region
+        if data.get('status') == 'success':
+            api_prov = _to_cn_region(data.get('regionName') or '')
+            _city = (data.get('city') or '').strip()
+            # 直辖市的 city 常是「西城区」这种区县名，取 regionName（北京市→北京）
+            if _city.endswith(('区', '县')) and api_prov:
+                _city = api_prov
+            api_city = _to_cn_region(_city)
     except Exception:
-        city = ''
-    if not city:
-        try:
-            resp = requests.get('https://ipinfo.io/%s/json' % exit_ip, timeout=1.0)
-            data = resp.json() if resp.status_code == 200 else {}
-            city = (data.get('city') or '').strip()
-        except Exception:
-            city = ''
-    if city:
-        _EXIT_CITY_CACHE[exit_ip] = (city, time.time() + _EXIT_CITY_TTL)
-        log_info('🌐 出口 IP 归属解析 %s -> %s' % (exit_ip, city))
+        pass
+    info_prov = info_city = ''
+    try:
+        resp = requests.get('https://ipinfo.io/%s/json' % exit_ip, timeout=1.5)
+        data = resp.json() if resp.status_code == 200 else {}
+        info_prov = _to_cn_region(data.get('region') or '')
+        info_city = _to_cn_region(data.get('city') or '')
+        if info_prov in _MUNICIPALITIES:
+            info_city = info_prov
+    except Exception:
+        pass
+    province = info_prov or api_prov
+    if info_prov and api_prov and info_prov != api_prov:
+        # 省份冲突时以 ipinfo 为准，避免 ip-api 把江西移动误标成北京
+        city = info_city or api_city
     else:
-        # 查不到也缓存 5 分钟（2026-12-13）：ip-api 2s + ipinfo 1s 都失败时不缓存，
-        # 会让每个请求都白等最多 3 秒；这类 IP 往往两个源都查不到，短时间重试意义不大。
-        _EXIT_CITY_CACHE[exit_ip] = ('', time.time() + 300)
+        city = api_city or info_city
+    if province in _MUNICIPALITIES:
+        city = province
+    now = time.time()
+    if province or city:
+        _EXIT_CITY_CACHE[exit_ip] = (city, now + _EXIT_CITY_TTL)
+        _EXIT_PROVINCE_CACHE[exit_ip] = (province, now + _EXIT_CITY_TTL)
+        log_info('🌐 出口 IP 归属解析 %s -> %s/%s' % (exit_ip, province or '?', city or '?'))
+    else:
+        # 查不到也缓存 5 分钟（2026-12-13）：避免每个请求都白等两次请求
+        _EXIT_CITY_CACHE[exit_ip] = ('', now + 300)
+        _EXIT_PROVINCE_CACHE[exit_ip] = ('', now + 300)
 
 
 def get_proxy_exit_city(exit_ip: str, resolve: bool = False) -> str:
@@ -177,6 +208,22 @@ def get_proxy_exit_city(exit_ip: str, resolve: bool = False) -> str:
     if resolve:
         _resolve_exit_city(exit_ip)
         hit = _EXIT_CITY_CACHE.get(exit_ip)
+        if hit and hit[1] >= time.time():
+            return hit[0]
+    return ''
+
+
+def get_proxy_exit_province(exit_ip: str, resolve: bool = False) -> str:
+    """查出口 IP 的归属省份（简称，如 江西）。"""
+    exit_ip = (exit_ip or '').strip()
+    if not exit_ip:
+        return ''
+    hit = _EXIT_PROVINCE_CACHE.get(exit_ip)
+    if hit and hit[1] >= time.time():
+        return hit[0]
+    if resolve:
+        _resolve_exit_city(exit_ip)
+        hit = _EXIT_PROVINCE_CACHE.get(exit_ip)
         if hit and hit[1] >= time.time():
             return hit[0]
     return ''
@@ -219,21 +266,25 @@ def _norm_city_name(c: str) -> str:
 
 
 def exit_city_ok(exit_ip: str, city: str, province: str) -> bool:
-    """出口 IP 的归属城市是否等于注册任务城市（市级口径）。
+    """出口归属地校验：任务指定城市就校验城市；只指定省就校验省。
 
-    任务只给省没给市时，只校验归属省；出口城市解析不到就放行（不误伤）。"""
+    出口归属解析不到时放行（不误伤）。"""
     exit_ip = (exit_ip or '').strip()
     city = (city or '').strip()
     province = (province or '').strip()
     if not exit_ip:
         return True
-    ec = get_proxy_exit_city(exit_ip, resolve=True)
-    if not ec:
-        return True
-    want = city or province
-    if not want:
-        return True
-    return _norm_city_name(ec) == _norm_city_name(want)
+    if city:
+        ec = get_proxy_exit_city(exit_ip, resolve=True)
+        if not ec:
+            return True
+        return _norm_city_name(ec) == _norm_city_name(city)
+    if province:
+        ep = get_proxy_exit_province(exit_ip, resolve=True)
+        if not ep:
+            return True
+        return _norm_city_name(ep) == _norm_city_name(province)
+    return True
 
 
 def reg_exit_try_use(exit_ip: str) -> bool:
