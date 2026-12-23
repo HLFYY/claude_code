@@ -2373,6 +2373,8 @@ def health():
         'status': 'ok',
         'service': 'mcd-api-refactored',
         'app_version': mcd_api.CLIENT_PROFILE.version,
+        # 账号级 iOS 协议档版本（下单客户端日志按账号协议取对应版本号，避免写死）
+        'ios_version': mcd_api.IOS_PROFILE.version,
         'upstream_api_base': mcd_api.API_BASE,
     })
 
