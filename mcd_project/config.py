@@ -41,6 +41,13 @@ PROXY_PROBE_RETRIES = int(os.getenv('MCD_PROXY_PROBE_RETRIES', '2'))
 PROXY_PROBE_MAX = int(os.getenv('MCD_PROXY_PROBE_MAX', '3'))   # 最多取几次代理
 PROXY_PROBE_URL = 'https://api2.mcd.cn/bff/common/normal/config'
 
+# 出口 IP 主动探测（2026-12-17）：神龙接口只回 ip:port、站大爷 type=1 也只回明文，
+# 这类渠道的"目标站看到的出口"只能探一次 echo 站拿到；在 _probe_proxy 探活通过后顺带做。
+# 全部异常吞掉、失败不影响探活结果，只记日志；MCD_PROXY_EXIT_PROBE=0 可整体关闭。
+PROXY_EXIT_PROBE_ENABLED = (os.getenv('MCD_PROXY_EXIT_PROBE', '1').strip() not in ('0', 'false', 'False'))
+PROXY_EXIT_PROBE_TIMEOUT = float(os.getenv('MCD_PROXY_EXIT_PROBE_TIMEOUT', '3'))
+PROXY_EXIT_PROBE_URLS = ('http://ip.3322.net/', 'http://myip.ipip.net/')
+
 # 浏览器(自动化过滑块)代理认证方式：
 #   True  = 动态 Chrome 扩展带账号密码(支持需认证的代理)
 #   False = 白名单(浏览器只用 IP:端口，代理侧按 IP 放行)
