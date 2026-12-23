@@ -270,7 +270,8 @@ Redis 账号记录的 `sid`、`refresh_token` 和当前账号对象；保留 tok
 
 **add_to_cart** — 添加商品到购物车
 - 核心参数：`store_code`、`be_code`、`product_code`、`product_name`、`product_image`、`quantity`(默认1)、`order_type`(默认1)、`daypart_code`、`product_type`(默认'1'，1=单品/7=套餐)、`combo_items`（套餐子项，仅套餐需要）、`modification`（规格，来自 `get_product_detail` 返回结构提取）
-- 附加参数：`suggestion_embedding`、`store_name`、`channel_code`(默认'03')、`order_mode`(默认'0')、`pin_id`、`pickup_time_type`、`card_id`、`card_type`、`coupon_code`、`coupon_id`、`gm_assist_service_code`、`membership_code`、`sequence`(默认-1)、`animation_id`
+- 附加参数：`suggestion_embedding`、`store_name`、`channel_code`(默认'03')、`order_mode`(默认'0')、`pin_id`、`pickup_time_type`、`card_id`、`card_type`、`coupon_code`、`coupon_id`、`promotion_id`、`gm_assist_service_code`、`membership_code`、`sequence`(默认-1)、`animation_id`
+- 用券加购说明：必须同时带 `coupon_code` + `coupon_id` + `promotion_id`（缺 `promotion_id` 麦当劳不会把券挂到商品上，按原价结算）；`coupon_code`/`coupon_id` 为空串时不下发。`promotion_id` 来自 `get_coupon_book` 券包（可用券接口不返回）。商品券（非订单级）加购后在购物车/订单校验中自动生效，无需 `useCouponList`
 - 对应上游：`PUT /bff/cart/carts`
 - 响应：更新后的购物车内容
 
@@ -313,6 +314,53 @@ Redis 账号记录的 `sid`、`refresh_token` 和当前账号对象；保留 tok
 - 对应上游：`POST /bff/ectrade/order/create`，body `{cityCode, goods:[{count,skuId}], preCommitNo, shopId, scene, executeType, gift, secKill}`
 - 开通麦金卡 = 调本接口下单拿 orderId/payId → 再走 get_payment_channels + create_payment 支付
 - ⚠️ 设备 `d` 被风控标记会返回 `code=6000232`「账号环境存在异常」；需干净 d
+
+### 优惠券 / 领券（v2.2 新增）
+
+**get_coupon_book** — 查询账号券包（普通券/充值券/权益卡）
+- 参数：`is_promoter`(默认0)、`order_mode`(默认'')、`scene`(默认'3')
+- 对应上游：`GET /bff/promotion/coupons/v2`
+- 响应：`productCouponType.coupons[].coupons[]`（商品券，含 `code`、`id`、`promotionId`、`title`、`discountInfo`、`currentDayAvailableCount`/`totalAvailableCount`、`specialProductCodes`、`tradeEndDateTime`、`datetimeText` 等）、`rechargeCouponType.coupons[]`（充值/权益券）
+
+**get_coupon_detail** — 单张券详情
+- 参数：`coupon_code`(必填)、`coupon_id`、`scene`(默认'0')
+- 对应上游：`GET /bff/promotion/coupons/{couponCode}?couponId=&scene=0`
+
+**get_available_coupons** — 查询本店 + 本取餐方式可用的券（字段已裁剪）
+- 参数：`store_code`(必填)、`order_type`(默认1，1=到店取餐 / 2=麦乐送)、`coupon_ids`(仅 mock 用)
+- 对应上游：`GET /bff/promotion/coupons/menu/available`
+- 响应：`{"coupons": [{"coupon_id", "code", "title", "enable", "special_product_codes", "trade_end", "total_available"}]}`
+- 说明：券码是账号维度的（同一 `coupon_id` 不同账号下实例码不同），下单只能用履约账号自己拉到的码；本接口不返回 `promotionId`，需用 `get_coupon_book` 按 `code` 补齐
+
+**get_coupon_products** — 查询某张券可兑换商品与券后价
+- 参数：`store_code`、`coupon_code`(必填)、`coupon_id`、`promotion_id`、`daypart_codes`（不传按当前时段）、`channel_code`(默认'03')、`order_type`(默认1)、`order_mode`(默认'0')、`be_code`、`pickup_time_type`
+- 对应上游：`GET /bff/promotion/coupons/products`
+- 响应：`productList[]`：`productCode`、`productName`、`productType`、`priceInfo.discountPrice`（券后价，分）、`priceInfo.eatInPrice`（原价，分）
+
+**post_app_exclusive** — APP 首页专属活动入口（领券流程入口）
+- 参数：`city_code`、`store_code`
+- 对应上游：`POST /bff/portal/home/app/exclusive`，body `{"cityCode", "simulationTest": 0, "storeCode"}`
+- 响应：`appExclusive.claimCoupons[]` / `redeemCoupons[]` / `titles[]`，从中取 `jumpLink`（或 `guideUrl`）进入活动页
+
+**get_claimable_coupons** — 查询活动页可领券（H5 web 签名）
+- 参数：`page_id`(默认'4R4AQAPr')、`city_code`(默认'310100')、`put_channel`(默认'03')、`current_channel`(默认'03')、`d`(可选，不传用请求上下文 d)
+- 对应上游：`GET /bff/member/page/coupon/customer/getable`
+- 签名：H5 web 签名（`build_web_headers`，见"五、通用说明 8"），token 为空、sid 同时在 header 与 query
+- 响应：`total`、`oneClickActionText`（一键领取/已领取）、`groups[].modules[].coupons[]`（`couponId`、`couponCode`、`promotionId`、`status`：1=可领取 / 2=已领取、`statusCalendarText`、`label`、`validateStartTime`、`validateEndTime`）
+- `page_id` 来自活动页 H5 HTML 中的 `window.page.basicInfo.encryptId`（取不到用 `id`）
+
+**bind_coupons** — 领取活动页券（H5 web 签名）
+- 参数：`coupons`(必填，couponId 字符串列表，或 `{couponId, bizId, receiveQuantity, newUserFlag}` 列表)、`page_id`(默认'4R4AQAPr')、`city_code`(默认'310100')、`channel_code`(默认'03')、`current_channel`(默认'03')、`vdata`(不传自动生成)、`sec_verify`(420 过滑块后重发用)、`d`(可选)
+- 对应上游：`POST /bff/member/coupon/bind`，body `{"channelCode", "coupons": [{"couponId", "bizId", "receiveQuantity", "newUserFlag"}], "pageId", "cityCode", "currentChannel", "vdata"}`
+- vdata：H5 数美 SMVdataSDK 的 web 指纹，不传时内部调用 `get_web_vdata()` 生成；body 带合法 vdata 时服务端不返回 420（线上实测直接成功）
+- 420 处理：首次可能返回 `420 + data.securityContext{punishId, verifySdk}`，过滑块后把 `base64("punishId;verifySdk;毫秒ts;rid")` 作为 `sec_verify`（请求头 `x-mcd-sec-verify`，不参与签名）重发，需与首次同出口 IP（通用路由支持 `pin_proxy`；也可走 `/api/captcha/submit_solve` + `/api/captcha/submit_status` 派发/轮询滑块）
+- 响应：`coupons[].{couponId, result, msg, campaignName, couponCodes[{couponCode, couponCodeStartTime, couponCodeEndTime}]}`
+
+**get_web_vdata** — 生成 H5 领券接口所需的 web vdata（纯 Python 复刻数美 SMVdataSDK.getVdata()）
+- 参数：`events`(可选，自定义事件列表)、`sid`/`token`/`d`/`proxies`（仅为调用签名统一，实际不依赖登录态与设备 d）
+- 返回：`{"type": "web", "ep": "<172字符RSA密文>", "version": "1.0.0", "data": "<hex>"}`，失败返回 `None`
+- ⚠️ 返回 dict，**不是** `(success, data, message)` 三元组，不能直接走通用路由 `/api/mcd/get_web_vdata`，由 `bind_coupons` 内部调用
+- 编码链：随机 uuid → `ep` = RSA PKCS1v15 加密 uuid（每次调用换新）；`priId = md5(uuid)[:16]`；`data` = hex(AES-128-CBC(key=priId, iv=`0102030405060708`, ZeroPadding)(base64(`,` 分隔十进制字节的 gzip(JSON(触摸事件)))))
 
 ### 支付
 
@@ -693,6 +741,36 @@ Redis 账号记录的 `sid`、`refresh_token` 和当前账号对象；保留 tok
 - 全局单例模式（`get_proxy_pool()`、`get_binding_manager()`）确保进程内不重复初始化
 - 多进程间通过 Redis 共享代理状态和绑定关系
 
+### 7. 领券 / 用券下单客户端流程（v2.2 新增）
+
+`run_api_client.py` 新增两个模式（依赖本地服务 + 已登录账号）：
+
+**coupon（领券）**：`python run_api_client.py coupon`
+1. `post_app_exclusive` 取首页活动入口，按 `jumpLink` 聚合去重并选择活动
+2. 请求活动 H5 页面解析 `pageId`（`window.page.basicInfo.encryptId || id`）
+3. `get_claimable_coupons` 查可领券（`status=1` 为可领取）
+4. 无券可领 → 跳过领取；有券可领 → 先查账号券数量（不展明细）→ 选择领取（回车=全部 / 序号逗号分隔 / n=退出）→ `bind_coupons`（遇 420 自动派滑块任务拿 rid 后拼 `sec_verify` 同代理重试）
+5. 最后统一 `get_coupon_book` 查账号券包并逐行打印，输出领券前后数量比对
+
+**coupon_order（用券下单）**：`python run_api_client.py coupon_order`
+1. `get_available_coupons` 拉本店可用券 → `get_coupon_book` 按 `code` 补 `promotionId`/`couponId` → 选券
+2. `get_coupon_products` 查该券适用商品与券后价 → 选商品
+3. `get_product_detail` 取默认规格 `modification` 与套餐子项 `comboItems`（每组取默认商品）
+4. `clear_cart` 清车 → `add_to_cart` 带 `coupon_code`/`coupon_id`/`promotion_id` 加购
+5. `get_order_validation_info` 校验（`productCouponInfo.usedCount` / `usedDiscountAmount` 确认券生效）→ 选就餐方式
+6. `get_nearest_store_info` 确认门店 → `get_order_promotion_info` → `submit_order` 提单，保存 `ORDER_GOODS_FILE` / `PAY_INFO_FILE`（可接 `payment old`）
+
+### 8. H5 Web 签名与 web vdata（v2.2 新增）
+
+领券相关接口（`get_claimable_coupons` / `bind_coupons`）走 H5 WebView 签名（`build_web_headers`），与 native 签名的差异：
+- AK/SK 用 `CLIENT_PROFILE.web_v4ak` / `web_v4sk`；参与签名的头为 `WEB_SIGNED_HEADERS = ['ct', 'language', 'sid', 'sv', 'token', 'v', 'x-mcd-gw-v', 'hct', 'hv']`（无 `p`，多 `hct`/`hv`）
+- `ct=web_ct`、`v=web_version`、`language=zh`、`hct=client_type`、`hv=version`、`token` 为空
+- `sid` 同时放 header 和 query；带 `request-timestamp`（毫秒）、`origin`/`referer` 指向 `https://cdn.mcd.cn` 活动页
+- `d` 头复用 native 设备 `d`（未传时取当前请求上下文 `_active_d`）
+- `x-mcd-sec-verify` 不参与签名，仅在 420 过滑块重发时携带
+
+web vdata 是 H5 领券接口的客户端指纹（数美 SMVdataSDK），由 `get_web_vdata()` 纯 Python 生成并自动注入 `bind_coupons` 的 body。编码链与浏览器原 SDK 逐字节一致；每次调用生成新 uuid/ep，等价于新开一次活动页。
+
 ---
 
 ## 六、使用示例
@@ -780,6 +858,58 @@ response = requests.post(f'{API_BASE}/api/mcd/create_payment', json={
 })
 payment = response.json()['data']
 print(f"支付宝支付串: {payment['channelPayData']}")
+```
+
+### 领券 / 用券下单示例（v2.2 新增）
+
+```python
+API_BASE = 'http://127.0.0.1:5001'
+PHONE = '13800138000'
+STORE_CODE = '1450688'
+
+# 1. 首页活动入口（取 jumpLink 后打开活动页 HTML 解析 pageId）
+r = requests.post(f'{API_BASE}/api/mcd/post_app_exclusive', json={
+    'phone': PHONE, 'city_code': '310100', 'store_code': STORE_CODE}).json()
+acts = (r['data'].get('appExclusive') or {}).get('claimCoupons') or []
+jump_link = acts[0]['jumpLink']
+PAGE_ID = '<从活动页 window.page.basicInfo.encryptId 解析>'
+
+# 2. 查活动页可领券（status=1 可领取）
+r = requests.post(f'{API_BASE}/api/mcd/get_claimable_coupons', json={
+    'phone': PHONE, 'page_id': PAGE_ID, 'city_code': '310100'}).json()
+
+# 3. 领券（coupons 传 couponId 列表）
+r = requests.post(f'{API_BASE}/api/mcd/bind_coupons', json={
+    'phone': PHONE, 'coupons': ['<couponId>'], 'page_id': PAGE_ID, 'city_code': '310100'}).json()
+# 若返回 420 + data.securityContext：派发滑块拿 rid → base64("punishId;verifySdk;ts;rid") 作 sec_verify 同代理重发
+
+# 4. 查账号券包
+r = requests.post(f'{API_BASE}/api/mcd/get_coupon_book', json={'phone': PHONE}).json()
+
+# 5. 用券下单：本店可用券 → 券适用商品 → 用券加购 → 订单校验 → 提单
+r = requests.post(f'{API_BASE}/api/mcd/get_available_coupons', json={
+    'phone': PHONE, 'store_code': STORE_CODE, 'order_type': 1}).json()
+coupon = r['data']['coupons'][0]
+r = requests.post(f'{API_BASE}/api/mcd/get_coupon_products', json={
+    'phone': PHONE, 'store_code': STORE_CODE, 'coupon_code': coupon['code'],
+    'coupon_id': coupon['coupon_id'], 'promotion_id': '<promotionId>'}).json()
+product = r['data']['productList'][0]
+r = requests.post(f'{API_BASE}/api/mcd/add_to_cart', json={
+    'phone': PHONE, 'store_code': STORE_CODE, 'product_code': product['productCode'],
+    'product_name': product['productName'], 'product_image': '',
+    'product_type': str(product.get('productType', '1')), 'quantity': 1,
+    'coupon_code': coupon['code'], 'coupon_id': coupon['coupon_id'],
+    'promotion_id': '<promotionId>'}).json()
+cart = r['data']
+r = requests.post(f'{API_BASE}/api/mcd/get_order_validation_info', json={
+    'phone': PHONE, 'store_code': STORE_CODE, 'order_type': 1, 'cart_type': 1}).json()
+```
+
+`run_api_client.py` 已把上述流程封装为 `coupon` / `coupon_order` 两个模式，可直接执行：
+
+```bash
+MCD_SERVER_URL=http://127.0.0.1:5001 python run_api_client.py coupon
+MCD_SERVER_URL=http://127.0.0.1:5001 python run_api_client.py coupon_order
 ```
 
 ### 代理池管理示例

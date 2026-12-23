@@ -47,6 +47,11 @@ class ClientProfile:
         角色）；不是麦当劳账号登录 sid，不随账号会话刷新。
     ta_sk：SecBox.getTaSK()。传入腾讯语音识别 LocalCredentialProvider，
         保存为 secretKey 并用于语音识别签名，不是埋点或 WebSocket 密钥。
+    web_v4ak / web_v4sk：H5 WebView 活动页（cdn.mcd.cn/cms/pages/memberdayAPP.html）
+        的独立 v4 签名 AK/SK，与 native 的 v4ak/v4sk 不是同一套。来自 2026-12-21
+        抓包 flows_261221-1005（查可领券 / 领券）并已验签；SK 由活动页 index-page JS
+        混淆数组还原。未抓到的版本保留空串，禁止回退混用 native 密钥。
+    web_version / web_ct：H5 请求头 v 与 ct；web 请求的 hct=client_type、hv=version。
 
     Java 调用点确认的是当前默认路径的用途，不证明密钥永久不变，也不证明服务端
     权限或有效期。HTTP、WebSocket、地图及语音的参数不能互相替代。
@@ -69,6 +74,10 @@ class ClientProfile:
     protocol: str = 'android'
     routing_id: str = '17'
     user_agent_override: str = ''
+    web_v4ak: str = field(default='', repr=False)
+    web_v4sk: str = field(default='', repr=False)
+    web_version: str = '1.5.0.1'
+    web_ct: str = '10'
 
     @property
     def user_agent(self):
@@ -87,6 +96,8 @@ CLIENT_PROFILES = {
         'ipxpa0xYshlRby1U1QU2oYsmQEtw3vpoHlJczAnz',
         api_base='https://api2.mcd.cn',
         wskey='vuqAv2DQaKVhyb74/1/6vtTTN0GPIdsfRAKidnK7SNg=',
+        web_v4ak='b5Q9KmBJlNjm7kAvuRFJ',
+        web_v4sk='E1K7gBmuGGjIdHoPSeWYDpvYuLc6gfGBFnT3FaVQ',
     ),
 }
 

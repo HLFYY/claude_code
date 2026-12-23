@@ -21,8 +21,8 @@ REDIS_SET_URL = dict(
 
 # 本机开发=True / 线上服务器=False（按 hostname 判定，沿用项目惯例）
 IS_LOCAL = 'houjie-' in socket.gethostname()
-# 本机(住宅IP)不走代理，线上服务器走白名单住宅代理；也可手动覆盖为 True/False
-USE_PROXY = True
+# 本机(住宅IP)直连不走代理，线上服务器走白名单住宅代理（按 hostname 判定；要强制开关直接改这行）
+USE_PROXY = not IS_LOCAL
 
 # 代理模式（USE_PROXY=True 时生效）：
 #   'static_after_login' = 登录成功后绑定静态代理，之后所有请求走静态（原逻辑）

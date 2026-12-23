@@ -9,6 +9,7 @@ import sys
 import json
 import os
 import time
+import base64
 import traceback
 
 import requests
@@ -18,9 +19,8 @@ CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.expanduser('~/datas/mcd')
 os.makedirs(DATA_DIR, exist_ok=True)
 
-# API 配置
-# API_BASE = 'http://127.0.0.1:5001'
-API_BASE = 'http://dns.xme.fan:5001'
+# API 配置（可用环境变量 MCD_SERVER_URL 覆盖，本地调试: MCD_SERVER_URL=http://127.0.0.1:5001）
+API_BASE = os.environ.get('MCD_SERVER_URL', 'http://dns.xme.fan:5001').rstrip('/')
 print(f'请求接口地址:{API_BASE}')
 # 默认配置
 DEFAULT_PHONE = '18019701277'
@@ -34,7 +34,7 @@ PAY_INFO_FILE = os.path.join(DATA_DIR, 'save_payment_info.json')
 PAY_MONEY_FILE = os.path.join(DATA_DIR, 'save_payment_money.json')
 
 # True = 登录/下单请求都带上省份+城市; False = 都不带(由服务端取凭证里已绑定的省市)
-SEND_LOCATION = False
+SEND_LOCATION = True
 # 代理源:用来测不同代理。'zdtps'=站大爷 / 'shenlong'=神龙 / ''=不传(用服务端默认 zdtps)
 PROXY_SOURCE = 'zdtps'
 
@@ -58,6 +58,7 @@ def _extra_params():
 
 def api_call(endpoint, method='GET', data=None, params=None):
     """通用 API 调用。always_short 代理模式:/api/mcd/ 业务接口按 SEND_LOCATION 自动注入省份+城市。"""
+    api_call.last_headers = {}
     # 业务接口自动带省份+城市(短效代理按地域复用);登录接口自己已传,用 setdefault 不覆盖
     loc = _extra_params()
     if endpoint.startswith('/api/mcd/') and loc:
@@ -78,6 +79,7 @@ def api_call(endpoint, method='GET', data=None, params=None):
         else:
             response = requests.get(url, params=params, timeout=30, proxies={'http': None, 'https': None})
 
+        api_call.last_headers = dict(response.headers)
         response.raise_for_status()
         return response.json()
 
@@ -94,6 +96,9 @@ def api_call(endpoint, method='GET', data=None, params=None):
     except requests.exceptions.RequestException as e:
         print(f"❌ API 请求失败: {traceback.format_exc()}")
         return {'success': False, 'message': f'API 请求失败: {str(e)}'}
+
+
+api_call.last_headers = {}
 
 
 def get_login_info():
@@ -1276,6 +1281,650 @@ def mcgold_flow():
     show_payment_result(phone, result)
 
 
+def _bind_coupons_with_captcha(phone, coupon_ids, page_id, city_code):
+    """调用 /api/mcd/bind_coupons；遇 420 则派发滑块任务 → 轮询 rid → 拼 sec_verify 同代理重试。"""
+    sec_verify = ''
+    pin_proxy = ''
+    result = {'success': False, 'message': '未执行'}
+    for attempt in range(1, 4):
+        payload = {
+            'phone': phone,
+            'coupons': coupon_ids,
+            'page_id': page_id,
+            'city_code': city_code,
+        }
+        if sec_verify:
+            payload['sec_verify'] = sec_verify
+        if pin_proxy:
+            payload['pin_proxy'] = pin_proxy
+        result = api_call('/api/mcd/bind_coupons', method='POST', data=payload)
+        if result.get('success'):
+            return result
+
+        data = result.get('data') or {}
+        sc = data.get('securityContext') if isinstance(data, dict) else None
+        msg = str(result.get('message') or '')
+        if not sc:
+            if '420' in msg:
+                print(f"❌ 领券返回 420 但无 securityContext: {result}")
+            return result
+
+        punish_id = str(sc.get('punishId') or '')
+        verify_sdk = sc.get('verifySdk') or 1
+        proxy_used = (api_call.last_headers or {}).get('X-Proxy-Used', '')
+        print(f"⚠️  命中 420 需要过滑块 punishId={punish_id} verifySdk={verify_sdk} proxy={proxy_used or '(直连)'}")
+
+        r = api_call('/api/captcha/submit_solve', method='POST', data={
+            'phone': phone, 'punish_id': punish_id, 'verify_sdk': verify_sdk,
+            'order_id': '', 'proxy': proxy_used,
+        })
+        if not r.get('success'):
+            print(f"❌ 派发滑块任务失败: {r.get('message')}")
+            return result
+
+        rid = ''
+        waited = 0
+        while waited < 180:
+            st = api_call('/api/captcha/submit_status', params={'phone': phone})
+            status = st.get('status')
+            if status == 'done':
+                rid = st.get('rid', '')
+                print(f"✅ 滑块通过 rid={rid[:24]}...")
+                break
+            if status == 'failed':
+                print(f"❌ 滑块失败: {st.get('msg', '')}")
+                return result
+            print(f"   滑块状态: {status or 'pending'} ... 已等待 {waited}s", flush=True)
+            time.sleep(3)
+            waited += 3
+        if not rid:
+            print("❌ 等待滑块超时(180s)")
+            return result
+
+        raw = f"{punish_id};{verify_sdk};{int(time.time() * 1000)};{rid}"
+        sec_verify = base64.b64encode(raw.encode('utf-8')).decode('ascii')
+        pin_proxy = proxy_used
+        print(f"🔄 第 {attempt} 次带 x-mcd-sec-verify 重试领券 (pin_proxy={pin_proxy or '(直连)'})...")
+    return result
+
+
+def _print_account_coupons(phone, detail=True, label=''):
+    """查询账号券包：detail=False 只打印券数量，detail=True 逐行打印每张券。"""
+    print(f"\n[{label or ('最后一步' if detail else '领券前')}] 查询账号优惠券...")
+    result = api_call('/api/mcd/get_coupon_book', method='POST', data={'phone': phone})
+    if not result.get('success'):
+        print(f"❌ 查询账号优惠券失败: {result.get('message')}")
+        return None
+    data = result.get('data') or {}
+    items = []
+    pct = data.get('productCouponType') or {}
+    for g in pct.get('coupons') or []:
+        items.extend(g.get('coupons') or [])
+    rct = data.get('rechargeCouponType') or {}
+    for c in rct.get('coupons') or []:
+        items.append(c if isinstance(c, dict) else {})
+    print(f"✅ 账号共有 {len(items)} 张优惠券")
+    if not detail:
+        return len(items)
+    for i, c in enumerate(items, 1):
+        di = c.get('discountInfo') or {}
+        price = f"{di.get('discountDesc', '')}{di.get('discountTypeText', '')}{di.get('discountValue', '')}"
+        tags = ','.join(str(t.get('label', '')) for t in (c.get('tags') or []) if isinstance(t, dict))
+        avail = f"{c.get('currentDayAvailableCount', '-')}/{c.get('totalAvailableCount', '-')}"
+        parts = [
+            f"{i:2d}. [{c.get('title', '')}]",
+            price,
+            c.get('datetimeText', '') or '',
+            f"可用{avail}",
+            f"code={c.get('code', '')}",
+        ]
+        if tags:
+            parts.append(tags)
+        if c.get('receivedDaysMsg'):
+            parts.append(c.get('receivedDaysMsg'))
+        print(" | ".join(p for p in parts if p))
+    return len(items)
+
+
+def _resolve_city_code():
+    """根据当前输入城市名从 city_codes.json 取 cityCode，取不到回退 310100。"""
+    city = (_CURRENT_CITY or DEFAULT_CITY or '').strip()
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'city_codes.json'), 'r', encoding='utf-8') as f:
+            codes = json.load(f)
+        for k, v in codes.items():
+            base = k.replace('市', '').replace('特别行政区', '')
+            if city in (k, base) or k.startswith(city):
+                return str((v or {}).get('code') or '310100')
+    except Exception:
+        pass
+    return '310100'
+
+
+def _resolve_page_id_from_link(jump_link):
+    """打开活动页 HTML，解析 window.page.basicInfo 拿 pageId（encryptId 优先）与页面名。"""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 10; Pixel Build/QP1A.190711.020; wv) '
+                      'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/74.0.3729.186 '
+                      'Mobile Safari/537.36mcd-android',
+    }
+    try:
+        r = requests.get(jump_link, timeout=20, headers=headers)
+        r.raise_for_status()
+        html = r.text
+        i = html.find('window.page=')
+        if i < 0:
+            i = html.find('window.page =')
+        if i >= 0:
+            eq = html.find('=', i)
+            obj, _ = json.JSONDecoder().raw_decode(html[eq + 1:].lstrip())
+            info = obj.get('basicInfo') or {}
+            pid = str(info.get('encryptId') or info.get('id') or '')
+            if pid:
+                return pid, str(info.get('pageName') or '')
+    except Exception as e:
+        print(f"⚠️  解析活动页 pageId 失败: {e}")
+    return '', ''
+
+
+def coupon_flow():
+    """领券流程：首页活动入口 → 选择活动页自动解析 pageId → 查可领券 → 领取（420 自动派滑块重试）→ 查账号券包。"""
+    print("=" * 60)
+    print("麦当劳领券流程")
+    print("=" * 60)
+
+    phone, token, sid, meddy_id = get_login_info()
+
+    city_code = _resolve_city_code()
+
+    store_code = ''
+    if os.path.exists(STORE_FILE):
+        try:
+            with open(STORE_FILE, 'r', encoding='utf-8') as f:
+                store_code = json.load(f).get('storeCode', '') or ''
+        except Exception:
+            store_code = ''
+
+    # 1. 首页活动入口（有哪些活动/券可领）
+    print(f"\n[步骤 1] 查询首页活动入口 (cityCode={city_code}, storeCode={store_code or '(空)'})...")
+    result = api_call('/api/mcd/post_app_exclusive', method='POST', data={
+        'phone': phone, 'city_code': city_code, 'store_code': store_code
+    })
+    activities = []
+    seen_links = set()
+    if result.get('success'):
+        app_ex = (result.get('data') or {}).get('appExclusive') or {}
+        claim_acts = app_ex.get('claimCoupons') or []
+        redeem = app_ex.get('redeemCoupons') or []
+        titles = app_ex.get('titles') or []
+        print(f"✅ 首页可领活动 {len(claim_acts)} 个，可兑换券 {len(redeem)} 张")
+        for a in claim_acts:
+            link = a.get('jumpLink') or a.get('guideUrl') or ''
+            if link and link not in seen_links:
+                seen_links.add(link)
+                activities.append({'name': a.get('name', ''), 'link': link})
+        for a in redeem:
+            link = a.get('jumpLink') or a.get('guideUrl') or ''
+            if link and link not in seen_links:
+                seen_links.add(link)
+                activities.append({'name': a.get('name', ''), 'link': link})
+        for t in titles:
+            link = t.get('jumpLink') or ''
+            if link and link not in seen_links:
+                seen_links.add(link)
+                activities.append({'name': t.get('text', ''), 'link': link})
+        for i, a in enumerate(activities, 1):
+            print(f"  {i}. {a['name']} -> {a['link']}")
+    else:
+        print(f"❌ 首页活动查询失败: {result.get('message')}")
+        sys.exit(1)
+
+    if not activities:
+        print("❌ 首页没有活动入口")
+        sys.exit(1)
+
+    if len(activities) == 1:
+        act = activities[0]
+        print(f"进入活动: {act['name']}")
+    else:
+        sel_act = input(f"\n选择要进入的活动 (回车默认 1): ").strip() or '1'
+        try:
+            act = activities[int(sel_act) - 1]
+        except Exception:
+            print("❌ 无效的活动序号")
+            sys.exit(1)
+
+    jump_link = act['link']
+    if not jump_link:
+        print("❌ 活动入口没有 jumpLink")
+        sys.exit(1)
+    page_id, page_name = _resolve_page_id_from_link(jump_link)
+    if not page_id:
+        print(f"❌ 无法从活动页解析 pageId: {jump_link}")
+        sys.exit(1)
+    print(f"✅ 活动页解析成功: pageId={page_id} pageName={page_name}")
+
+    # 2. 活动页可领券
+    print(f"\n[步骤 2] 查询活动页可领券 (pageId={page_id}, cityCode={city_code})...")
+    result = api_call('/api/mcd/get_claimable_coupons', params={
+        'phone': phone, 'page_id': page_id, 'city_code': city_code
+    })
+    if not result.get('success'):
+        print(f"❌ 查询可领券失败: {result.get('message')}")
+        sys.exit(1)
+
+    data = result.get('data') or {}
+    coupons = []
+    for g in data.get('groups') or []:
+        for m in g.get('modules') or []:
+            for c in m.get('coupons') or []:
+                coupons.append(c)
+    claimable = [c for c in coupons if c.get('status') == 1]
+    print(f"✅ 共 {len(coupons)} 张券：可领取 {len(claimable)} 张"
+          f"（oneClickActionText={data.get('oneClickActionText')}）")
+    for i, c in enumerate(coupons, 1):
+        state = c.get('statusCalendarText') or c.get('label') or ('可领取' if c.get('status') == 1 else f"status={c.get('status')}")
+        print(f"  {i:2d}. [{state}] {c.get('couponId')} promo={c.get('promotionId')} "
+              f"{c.get('validateStartTime', '')}~{c.get('validateEndTime', '')}")
+
+    before_count = None
+    if not claimable:
+        print("\n✅ 活动券已领取（无可领券），跳过领取，直接查询账号优惠券")
+    else:
+        # 领券前先查账号券数量，便于领后比对
+        before_count = _print_account_coupons(phone, detail=False, label='领券前')
+
+        # 3. 选择要领取的券
+        sel = input(f"\n领取方式: 回车=领取全部可领({len(claimable)}张), 输入序号(逗号分隔), n=退出: ").strip()
+        if sel.lower() == 'n':
+            print("已取消领取")
+        else:
+            if not sel:
+                chosen = claimable
+            else:
+                chosen = []
+                for part in sel.split(','):
+                    part = part.strip()
+                    if not part.isdigit():
+                        continue
+                    idx = int(part) - 1
+                    if 0 <= idx < len(coupons) and coupons[idx].get('status') == 1:
+                        chosen.append(coupons[idx])
+            if not chosen:
+                print("❌ 未选择到可领取的券")
+            else:
+                coupon_ids = [c.get('couponId') for c in chosen]
+                print(f"准备领取 {len(coupon_ids)} 张券: {coupon_ids}")
+
+                # 4. 领券（420 自动过滑块重试）
+                print("\n[步骤 3] 提交领券...")
+                result = _bind_coupons_with_captcha(phone, coupon_ids, page_id, city_code)
+                if not result.get('success'):
+                    print(f"❌ 领券失败: {result.get('message')}")
+                    if result.get('data'):
+                        print(f"   data: {json.dumps(result.get('data'), ensure_ascii=False)[:800]}")
+                else:
+                    print("✅ 领券成功")
+                    bind_data = result.get('data') or {}
+                    for c in bind_data.get('coupons') or []:
+                        print(f"  - couponId={c.get('couponId')} result={c.get('result')} msg={c.get('msg')} campaign={c.get('campaignName')}")
+                        for cc in c.get('couponCodes') or []:
+                            print(f"    couponCode={cc.get('couponCode')} "
+                                  f"{cc.get('couponCodeStartTime', '')}~{cc.get('couponCodeEndTime', '')}")
+
+    # 5. 最后一步：查询账号优惠券并逐行打印（已领取/未领取都会执行）
+    after_count = _print_account_coupons(phone, detail=True, label='领券后/最后一步')
+    if before_count is not None and after_count is not None:
+        print(f"📊 券数量比对: 领券前 {before_count} 张 -> 领券后 {after_count} 张，新增 {after_count - before_count} 张")
+
+    print("\n流程结束")
+    print("=" * 60)
+
+
+def _get_coupon_promotion_map(phone):
+    """从账号券包取 code -> {promotion_id, coupon_id} 映射（可用券接口不返回 promotionId）。"""
+    result = api_call('/api/mcd/get_coupon_book', method='POST', data={'phone': phone})
+    mapping = {}
+    if not result.get('success'):
+        return mapping
+    data = result.get('data') or {}
+    pct = data.get('productCouponType') or {}
+    for g in pct.get('coupons') or []:
+        for c in g.get('coupons') or []:
+            code = str(c.get('code') or '').strip()
+            if code:
+                mapping[code] = {
+                    'promotion_id': str(c.get('promotionId') or ''),
+                    'coupon_id': str(c.get('id') or g.get('id') or ''),
+                }
+    rct = data.get('rechargeCouponType') or {}
+    for c in rct.get('coupons') or []:
+        if not isinstance(c, dict):
+            continue
+        code = str(c.get('code') or '').strip()
+        if code and code not in mapping:
+            mapping[code] = {
+                'promotion_id': str(c.get('promotionId') or ''),
+                'coupon_id': str(c.get('id') or ''),
+            }
+    return mapping
+
+
+def _build_combo_items_from_detail(product_detail):
+    """从商品详情 comboItems 构建加购用套餐子项（每组取默认商品 + 默认规格）。"""
+    from mcd_api import extract_default_modification
+    combo_items = []
+    for ci in product_detail.get('comboItems') or []:
+        cps = ci.get('comboProducts') or []
+        if not cps:
+            continue
+        chosen = next((p for p in cps if p.get('isDefault') == 1), cps[0])
+        cp_item = {
+            'animationId': '',
+            'code': chosen.get('code', ''),
+            'quantity': 1,
+        }
+        mod = extract_default_modification(chosen)
+        if mod:
+            cp_item['modification'] = mod
+        combo_items.append({
+            'animationId': '',
+            'comboProducts': [cp_item],
+            'round': str(ci.get('round') or (len(combo_items) + 1)),
+        })
+    return combo_items
+
+
+def coupon_order_flow():
+    """用券下单流程：本店可用券 → 选券 → 券适用商品 → 加购(带券码/couponId/promotionId) → 校验 → 提交订单。"""
+    print("=" * 60)
+    print("麦当劳用券下单流程")
+    print("=" * 60)
+
+    phone, token, sid, meddy_id = get_login_info()
+    print("✅ 登录验证通过")
+
+    if not os.path.exists(STORE_FILE):
+        print(f"\n❌ 未找到店铺信息文件: {STORE_FILE}")
+        print("请先运行: python run_api_client.py store")
+        sys.exit(1)
+
+    with open(STORE_FILE, 'r', encoding='utf-8') as f:
+        store_info = json.load(f)
+    store_code = store_info.get('storeCode', '')
+    store_name = store_info.get('storeName', '')
+    be_code = store_info.get('beCode', '')
+    latitude = store_info.get('latitude', DEFAULT_LATITUDE)
+    longitude = store_info.get('longitude', DEFAULT_LONGITUDE)
+    print(f"\n已加载店铺: {store_name} ({store_code})")
+
+    # 1. 本店可用券
+    print("\n[步骤 1] 查询本店可用优惠券...")
+    result = api_call('/api/mcd/get_available_coupons', params={
+        'phone': phone, 'store_code': store_code, 'order_type': 1
+    })
+    if not result.get('success'):
+        print(f"❌ 查询可用券失败: {result.get('message')}")
+        sys.exit(1)
+    all_coupons = (result.get('data') or {}).get('coupons') or []
+    usable = [c for c in all_coupons if c.get('enable') and (c.get('total_available') or 0) > 0]
+    if not usable:
+        print("❌ 当前门店没有可用券")
+        sys.exit(1)
+    promo_map = _get_coupon_promotion_map(phone)
+    print(f"✅ 本店可用券 {len(usable)} 张:")
+    for i, c in enumerate(usable, 1):
+        info = promo_map.get(c.get('code', ''), {})
+        c['promotion_id'] = info.get('promotion_id', '')
+        c['coupon_id'] = c.get('coupon_id') or info.get('coupon_id', '')
+        print(f"  {i}. {c.get('title')} | 券后商品={','.join(c.get('special_product_codes') or [])} "
+              f"| code={c.get('code')} | promo={c.get('promotion_id')} | 有效期至 {c.get('trade_end')}")
+    sel = input(f"\n选择要使用的券 (1-{len(usable)}, 回车默认 1): ").strip() or '1'
+    try:
+        coupon = usable[int(sel) - 1]
+    except Exception:
+        print("❌ 无效的券序号")
+        sys.exit(1)
+    if not coupon.get('promotion_id'):
+        print("⚠️  券包中未找到该券的 promotionId，可能导致券不生效")
+    print(f"已选券: {coupon.get('title')} (code={coupon.get('code')})")
+
+    # 2. 券适用商品
+    print("\n[步骤 2] 查询该券适用商品...")
+    result = api_call('/api/mcd/get_coupon_products', params={
+        'phone': phone, 'store_code': store_code,
+        'coupon_code': coupon.get('code', ''),
+        'coupon_id': coupon.get('coupon_id', ''),
+        'promotion_id': coupon.get('promotion_id', ''),
+        'order_type': 1,
+    })
+    if not result.get('success'):
+        print(f"❌ 查询券适用商品失败: {result.get('message')}")
+        sys.exit(1)
+    products = (result.get('data') or {}).get('productList') or []
+    if not products:
+        print("❌ 该券在当前门店/时段没有可用商品")
+        sys.exit(1)
+    print(f"✅ 券适用商品 {len(products)} 个:")
+    for i, p in enumerate(products, 1):
+        pi = p.get('priceInfo') or {}
+        print(f"  {i}. {p.get('productName')} ({p.get('productCode')}) "
+              f"券后 ¥{pi.get('discountPriceText')} / 原价 ¥{pi.get('eatInPriceText')}")
+    if len(products) == 1:
+        product = products[0]
+    else:
+        psel = input(f"\n选择商品 (1-{len(products)}, 回车默认 1): ").strip() or '1'
+        try:
+            product = products[int(psel) - 1]
+        except Exception:
+            print("❌ 无效的商品序号")
+            sys.exit(1)
+
+    product_code = product.get('productCode', '')
+    product_name = product.get('productName', '')
+    product_type = str(product.get('productType', '1'))
+
+    # 3. 商品详情（默认规格 / 套餐子项）
+    print(f"\n[步骤 3] 获取商品详情 ({product_code})...")
+    result = api_call('/api/mcd/get_product_detail', params={
+        'phone': phone, 'product_code': product_code,
+        'store_code': store_code, 'be_code': be_code, 'order_type': 1,
+    })
+    if not result.get('success'):
+        print(f"❌ 获取商品详情失败: {result.get('message')}")
+        sys.exit(1)
+    detail = (result.get('data') or {}).get('product') or {}
+    product_name = detail.get('name') or product_name
+    product_image = detail.get('image') or ''
+    from mcd_api import extract_default_modification
+    modification = extract_default_modification(detail)
+    combo_items = _build_combo_items_from_detail(detail) if detail.get('comboItems') else None
+    print(f"✅ {product_name} ({product_code}) type={product_type} "
+          f"modification={'有' if modification else '无'} comboItems={len(combo_items or [])}")
+
+    # 4. 清空购物车
+    print("\n[步骤 4] 清空购物车...")
+    result = api_call('/api/mcd/clear_cart', method='POST', data={
+        'phone': phone, 'store_code': store_code, 'be_code': be_code,
+        'order_type': 1, 'store_name': store_name,
+    })
+    print(f"{'✅' if result.get('success') else '⚠️ '} {result.get('message', '')}")
+
+    # 5. 加购（带券码 / couponId / promotionId）
+    print("\n[步骤 5] 用券加购...")
+    result = api_call('/api/mcd/add_to_cart', method='POST', data={
+        'phone': phone, 'store_code': store_code, 'be_code': be_code,
+        'product_code': product_code, 'product_name': product_name,
+        'product_image': product_image, 'product_type': product_type,
+        'modification': modification, 'combo_items': combo_items,
+        'quantity': 1, 'order_type': 1, 'store_name': store_name,
+        'coupon_code': coupon.get('code', ''),
+        'coupon_id': coupon.get('coupon_id', ''),
+        'promotion_id': coupon.get('promotion_id', ''),
+    })
+    if not result.get('success'):
+        print(f"❌ 加购失败: {result.get('message')}")
+        sys.exit(1)
+    cart_detail = (result.get('data') or {}).get('cartDetail') or {}
+    cart_products = cart_detail.get('products') or []
+    print(f"✅ 加购成功, 购物车商品数: {len(cart_products)}")
+    for idx, p in enumerate(cart_products, 1):
+        cp = p.get('coupon') or {}
+        print(f"  {idx}. {p.get('name')} x{p.get('quantity')} 原价¥{p.get('subTotalPrice', 0) / 100:.2f} "
+              f"实付¥{p.get('realPrice', 0) / 100:.2f} 券={cp.get('name') or '-'}")
+    print(f"购物车合计: 原价¥{cart_detail.get('totalPrice', 0) / 100:.2f} -> "
+          f"实付¥{cart_detail.get('realTotalPrice', 0) / 100:.2f}")
+
+    # 6. 订单校验
+    print("\n[步骤 6] 获取订单验证信息...")
+    result = api_call('/api/mcd/get_order_validation_info', params={
+        'phone': phone, 'store_code': store_code, 'be_code': be_code,
+        'order_type': 1, 'cart_type': 1,
+    })
+    if not result.get('success'):
+        print(f"❌ 获取订单验证信息失败: {result.get('message')}")
+        sys.exit(1)
+    validation_data = result.get('data') or {}
+    confirm_info = validation_data.get('confirmInfo') or {}
+    price_info = confirm_info.get('productPriceInfo') or {}
+    product_status_list = (validation_data.get('validation') or {}).get('productStatusList') or []
+    if product_status_list:
+        print("\n订单商品列表:")
+        for idx, pdata in enumerate(product_status_list, 1):
+            print(f"  {idx}. {pdata.get('name', '')} x{pdata.get('quantity', 1)}")
+    total_amount = float(price_info.get('totalAmount') or 0)
+    real_total_amount = float(price_info.get('realTotalAmount') or 0)
+    discount_amount = float(price_info.get('discountAmount') or 0)
+    coupon_info = price_info.get('couponInfo') or {}
+    product_coupon_info = price_info.get('productCouponInfo') or {}
+    used_count = product_coupon_info.get('usedCount', coupon_info.get('usedCount', 0))
+    used_discount = product_coupon_info.get('usedDiscountAmount', coupon_info.get('usedDiscountAmount', '0'))
+    print(f"\n原价: ¥{total_amount:.2f}")
+    print(f"优惠: ¥{discount_amount:.2f} (券 usedCount={used_count}, usedDiscountAmount={used_discount})")
+    print(f"实付: ¥{real_total_amount:.2f}")
+    if not used_count:
+        print("⚠️  校验信息显示券未生效（usedCount=0）")
+
+    # 就餐方式
+    eat_type_options = ((confirm_info.get('storePickUpInfo') or {}).get('eatTypeOptions') or [])
+    eat_type_code = 'eat-in'
+    if eat_type_options:
+        print("\n就餐方式:")
+        for idx, option in enumerate(eat_type_options, 1):
+            flag = ' (默认)' if option.get('selected') else ''
+            print(f"  {idx}. {option.get('text')} - {option.get('subText')}{flag}")
+        default_idx = next((i for i, o in enumerate(eat_type_options, 1) if o.get('selected')), 1)
+        eat_idx = input(f"\n请选择就餐方式 (1-{len(eat_type_options)}, 回车默认 {default_idx}): ").strip() or str(default_idx)
+        if eat_idx.isdigit() and 1 <= int(eat_idx) <= len(eat_type_options):
+            eat_type_code = eat_type_options[int(eat_idx) - 1].get('code', 'eat-in')
+        else:
+            eat_type_code = eat_type_options[default_idx - 1].get('code', 'eat-in')
+            print("⚠️  无效选择，使用默认")
+        print(f"已选就餐方式: {eat_type_code}")
+
+    confirm = input("\n是否继续提交订单? (y/n): ").strip().lower()
+    if confirm != 'y':
+        print("❌ 已取消")
+        sys.exit(0)
+
+    # 7. 门店信息
+    print("\n[步骤 7] 获取门店信息...")
+    result = api_call('/api/mcd/get_nearest_store_info', params={
+        'phone': phone, 'store_code': store_code,
+        'latitude': latitude, 'longitude': longitude, 'be_code': be_code,
+    })
+    if not result.get('success'):
+        print(f"❌ 获取门店信息失败: {result.get('message')}")
+        sys.exit(1)
+    store_data = result.get('data') or {}
+    nearest_store_info = store_data.get('nearestStoreInfo') or {}
+    print(f"✅ 门店: {nearest_store_info.get('storeName', store_name)}")
+    if store_data.get('text'):
+        print(f"提示: {store_data.get('text')}")
+    confirm = input("\n是否确认门店? (y/n): ").strip().lower()
+    if confirm != 'y':
+        print("❌ 已取消")
+        sys.exit(0)
+
+    # 8. 保存订单数据
+    cart_product_list = price_info.get('cartProductList') or []
+    if not cart_product_list:
+        print("❌ 订单验证信息中未获取到商品数据")
+        sys.exit(1)
+    card_list = ((price_info.get('rightCardInfo') or {}).get('cardList') or [])
+    menu_card_list = [{
+        'menuCardType': 0,
+        'menuMembershipCode': card.get('menuMembershipCode', ''),
+        'menuMembershipSpecId': card.get('menuMembershipSpecId', ''),
+        'productCode': card.get('productCode', ''),
+    } for card in card_list]
+    real_total_str = str(price_info.get('realTotalAmount', '0'))
+    order_data = {
+        'phone': phone,
+        'storeCode': store_code,
+        'storeName': store_name,
+        'beCode': be_code,
+        'cartItems': cart_product_list,
+        'menuCardList': menu_card_list,
+        'beType': '1',
+        'orderType': '1',
+        'eatTypeCode': eat_type_code,
+        'tablewareCode': 'no',
+        'pinId': '',
+        'latitude': latitude,
+        'longitude': longitude,
+        'realTotalAmount': real_total_str,
+    }
+    with open(ORDER_GOODS_FILE, 'w', encoding='utf-8') as f:
+        json.dump(order_data, f, ensure_ascii=False, indent=2)
+    print(f"\n✅ 订单数据已保存到: {ORDER_GOODS_FILE}")
+
+    # 8.5 促销信息（真机结算链路：validationinfo -> promotion -> orders）
+    print("\n[步骤 8] 获取订单促销信息...")
+    result = api_call('/api/mcd/get_order_promotion_info', method='POST', data={
+        'phone': phone, 'store_code': store_code, 'cart_items': cart_product_list,
+        'menu_card_list': menu_card_list, 'real_total_amount': real_total_str,
+        'be_type': '1', 'order_type': '1', 'eat_type_code': eat_type_code,
+        'tableware_code': 'no', 'pin_id': '',
+    })
+    print(f"{'✅' if result.get('success') else '⚠️ '} {result.get('message', '')}")
+
+    # 9. 提交订单
+    print("\n[步骤 9] 提交订单...")
+    result = api_call('/api/mcd/submit_order', method='POST', data={
+        'phone': phone, 'store_code': store_code,
+        'cart_items': cart_product_list, 'menu_card_list': menu_card_list,
+        'real_total_amount': real_total_str,
+        'be_type': '1', 'order_type': '1', 'eat_type_code': eat_type_code,
+        'tableware_code': 'no', 'pin_id': '',
+        'latitude': latitude, 'longitude': longitude,
+    })
+    if not result.get('success'):
+        print(f"❌ 提交订单失败: {result.get('message')}")
+        if result.get('data'):
+            print(f"   data: {json.dumps(result.get('data'), ensure_ascii=False)[:800]}")
+        sys.exit(1)
+    order_result = result.get('data') or {}
+    order_id = order_result.get('orderId', '')
+    pay_id = order_result.get('payId', '')
+    print(f"✅ {result.get('message', '提交成功')}")
+    print(f"订单ID: {order_id}")
+    print(f"支付ID: {pay_id}")
+    if order_id and pay_id:
+        payment_info = {
+            'orderId': order_id,
+            'payId': pay_id,
+            'realTotalAmount': real_total_str,
+            'storeName': store_name,
+            'timestamp': datetime.now().isoformat(),
+        }
+        with open(PAY_INFO_FILE, 'w', encoding='utf-8') as f:
+            json.dump(payment_info, f, ensure_ascii=False, indent=2)
+        print(f"✅ 支付信息已保存到: {PAY_INFO_FILE}")
+        print("\n如需继续支付: python run_api_client.py payment old")
+    print("=" * 60)
+
+
 def main():
     if len(sys.argv) < 2:
         print("用法:")
@@ -1284,6 +1933,8 @@ def main():
         print("  python run_api_client.py payment - 支付流程（提交订单并保存支付信息）")
         print("  python run_api_client.py payment old - 使用已保存的订单ID和支付ID")
         print("  python run_api_client.py mcgold  - 开通麦金卡（选套餐→开通→支付宝支付数据）")
+        print("  python run_api_client.py coupon - 领券流程（首页选活动→自动解析pageId→查可领券→领取→查券包）")
+        print("  python run_api_client.py coupon_order - 用券下单流程（选券→券适用商品→用券加购→校验→提交订单）")
         sys.exit(1)
 
     mode = sys.argv[1]
@@ -1297,9 +1948,13 @@ def main():
         payment_flow(arg2=arg2)
     elif mode == 'mcgold':
         mcgold_flow()
+    elif mode == 'coupon':
+        coupon_flow()
+    elif mode == 'coupon_order':
+        coupon_order_flow()
     else:
         print(f"❌ 未知模式: {mode}")
-        print("支持的模式: store, order, payment, mcgold")
+        print("支持的模式: store, order, payment, mcgold, coupon, coupon_order")
         sys.exit(1)
 
 

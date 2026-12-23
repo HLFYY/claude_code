@@ -18,12 +18,14 @@ import json
 import time
 import random
 import re
+import zlib
 from urllib.parse import quote, urlsplit
 
 import requests
 from datetime import datetime
 from email.utils import formatdate
-from Crypto.Cipher import AES
+from Crypto.Cipher import AES, PKCS1_v1_5
+from Crypto.PublicKey import RSA
 from Crypto.Util.Padding import pad
 
 # 导入配置
@@ -59,6 +61,15 @@ SIGNED_HEADERS = ['ct', 'language', 'p', 'sid', 'sv', 'token', 'v', 'x-mcd-gw-v'
 # iOS 签名头：7 个，没有 p（2026-12-22 实测）
 IOS_SIGNED_HEADERS = ['ct', 'language', 'sid', 'sv', 'token', 'v', 'x-mcd-gw-v']
 
+# ---- H5 WebView 签名（2026-12-21 抓包 flows_261221-1005 还原并验签通过）----
+# 活动页 cdn.mcd.cn/cms/pages/memberdayAPP.html 里的 XHR（查可领券/领券）不走 native 签名：
+# 另一套 AK/SK（见 mcd_profiles.ClientProfile.web_v4ak/web_v4sk）、签名头顺序无 p 而多 hct/hv、
+# ct/v 取 profile 的 web_ct/web_version、language=zh、token 为空。
+# 这里只放协议/页面常量，密钥与版本参数统一由 mcd_profiles 按客户端构建管理。
+WEB_SIGNED_HEADERS = ['ct', 'language', 'sid', 'sv', 'token', 'v', 'x-mcd-gw-v', 'hct', 'hv']
+WEB_ORIGIN = 'https://cdn.mcd.cn'
+WEB_REFERER = 'https://cdn.mcd.cn/cms/pages/memberdayAPP.html?envH=r2'
+
 # API 端点
 API_BASE = CLIENT_PROFILE.api_base
 API2_BASE = 'https://api2.mcd.cn'
@@ -81,14 +92,14 @@ BIZ_MAP = {
     '/bff/store/stores/hottags': ('103', '1014'),
     '/bff/store/stores/{id}': ('101', '1004'),
     '/bff/store/stores/getNearest/{id}': ('202', '1021'),
-    '/bff/spc/menu': ('101', '1006'),
+    '/bff/spc/menu': ('101', '1009'),                  # 12-21 抓包修正（原 101/1006）
     '/bff/spc/menu/campaign': ('', ''),               # 抓包实测不带场景头
     '/bff/spc/frequent': ('101', '1009'),
     '/bff/spc/products/detail/{code}': ('101', '1001'),
     '/bff/cart/carts': ('101', '1007'),
     '/bff/cart/carts/empty': ('200', '1003'),
     '/bff/promotion/coupons/card': ('', ''),          # 抓包实测不带场景头
-    '/bff/promotion/price/calculate/product': ('101', '1001'),
+    '/bff/promotion/price/calculate/product': ('', ''),  # 12-21 抓包实测不带场景头（原 101/1001）
     '/bff/order/confirmation/validationinfo': ('200', '1004'),
     '/bff/order/confirmation/promotion': ('202', '1020'),
     '/bff/order/confirmation/addon': ('', ''),        # 11-26 真机实测不带场景头（原 202/1012 是旧版入口）
@@ -117,9 +128,9 @@ BIZ_MAP = {
     '/bff/portal/home/tabBar': ('100', '1025'),
     '/bff/portal/account/center/base': ('100', '1025'),
     '/bff/portal/home/splash': ('100', '1021'),
-    '/bff/portal/version/upgrade': ('100', '1017'),
-    '/bff/common/normal/share': ('100', '1012'),
-    '/mc/api/msg/box/unread': ('100', '1018'),
+    '/bff/portal/version/upgrade': ('100, 201', '1017, 1020'),
+    '/bff/common/normal/share': ('100, 500', '1012, 1025'),
+    '/mc/api/msg/box/unread': ('100, 201', '1018, 1025'),
     '/bff/portal/richpop/v2': ('100', '1006'),
     '/bff/common/widget/UserWidget': ('', ''),
     '/bff/spc/bias/grills/collection': ('', ''),
@@ -127,6 +138,54 @@ BIZ_MAP = {
     '/bff/portal/home/app/exclusive': ('', ''),
     '/bff/member/user/portal/v3': ('', ''),
     '/bff/journey/calendar/campaign': ('', ''),
+    # ---- 2026-12-18 查询类接口（真机 flows_261218-1351 / 1315 / 261217-16 抓包实测）----
+    '/bff/promotion/coupons/v2': ('100, 201', '1011, 1013'),
+    '/bff/promotion/coupons/{code}': ('', ''),
+    '/bff/promotion/coupons/products': ('101', '1012'),
+    '/bff/promotion/coupons/menu/available': ('201', '1074'),
+    '/bff/member/mwallet/balance': ('501', '1006'),
+    '/mc/api/msg/box/list': ('201', '1055'),
+    '/bff/order/orders/needInvoice': ('201', '1083'),
+    '/bff/order/orders/category': ('202', '1002'),
+    '/bff/order/orders/invoices': ('201', '1082'),
+    '/bff/order/orders/{id}': ('202', '1023'),
+    '/bff/member/user/portal/info': ('201', '1029'),
+    '/bff/myrewards/api/omm/channel': ('', ''),
+    '/bff/market/lottery/point/channel': ('', ''),
+    '/bff/market/lottery/point/prize/list': ('', ''),
+    '/bff/ecmall/points/shop/account': ('', ''),
+    '/bff/ecmall/mallPosition/getPointAndCredits': ('', ''),
+    '/bff/ecmall/detail/{code}': ('300', '1018'),
+    '/bff/market/pointCommodity/list': ('', ''),
+    '/bff/ectrade/gift/pending/list': ('', ''),
+    '/bff/ectrade/v2/order/list': ('202', '1006'),
+    '/bff/market/user/prize/list': ('', ''),
+    '/bff/myrewards/benefit/use/detail/{code}': ('', ''),
+    # ---- 2026-12-18 顺带补齐已有函数的场景头缺口（全抓包实测）----
+    '/bff/ectrade/order/create': ('300', '1021'),
+    '/bff/portal/home/orderinfo': ('100', '1009'),
+    '/bff/myrewards/benefit/detail/spec/{benefit_id}': ('', ''),
+    '/bff/common/normal/campaign/materials': ('', ''),
+    '/bff/journey/badge/order/pop': ('', ''),
+    '/bff/mc/loyalty/reward/preCalculateReward': ('', ''),
+    '/bff/portal/home/hotActivity': ('', ''),
+    '/bff/portal/version/mdl': ('', ''),
+    '/bff/store/stores/community': ('', ''),
+    # ---- 2026-12-21 抓包 flows_261221-1005（领券页/下单/积分商城/取消订单）----
+    '/bff/order/pin/inprogress': ('', ''),
+    '/bff/ectrade/order/exchangeRecord/latest': ('', ''),
+    '/bff/ecmall/aggregation/spu/list': ('', ''),
+    '/bff/ecmall/mallPosition/getGroupBuy': ('', ''),
+    '/bff/ecmall/v2/feeds': ('', ''),
+    '/bff/ecmall/mallPosition/getWelfare': ('', ''),
+    '/bff/store/menu/nearby/stores': ('', ''),
+    '/bff/market/lottery/point/slot/carousel/{activity_code}': ('', ''),
+    '/bff/ecmall/detail/spec/{spu_id}': ('300', '1019'),
+    '/bff/ecmall/gift/card/packages': ('', ''),
+    '/bff/ectrade/settle/detail': ('300', ''),
+    '/bff/ectrade/order/detail': ('300', ''),
+    # 同 path 的 GET(202/1003) 与 PUT(202/1033) 场景头不同，cancel_order 显式传 202/1033
+    '/bff/order/orders/{id}/cancellation': ('202', '1003'),
 }
 _BIZ_DEFAULT = ('102', '1006')
 
@@ -135,8 +194,15 @@ def _norm_path(path):
     """把 path 里的数字 id / 商品 code 规整成占位,用于 BIZ_MAP 查表。"""
     p = (path or '').split('?')[0]
     p = re.sub(r'/getNearest/[^/]+', '/getNearest/{id}', p)
-    p = re.sub(r'/detail/[^/]+', '/detail/{code}', p)
+    p = re.sub(r'/benefit/detail/spec/[^/]+', '/benefit/detail/spec/{benefit_id}', p)
+    p = re.sub(r'^/bff/ecmall/detail/spec/[^/]+', '/bff/ecmall/detail/spec/{spu_id}', p)
+    p = re.sub(r'/detail/(?!spec/)[^/]+', '/detail/{code}', p)
     p = re.sub(r'/stores/\d+$', '/stores/{id}', p)
+    p = re.sub(r'^/bff/order/orders/\d+$', '/bff/order/orders/{id}', p)
+    p = re.sub(r'^/bff/order/orders/\d+/cancellation$', '/bff/order/orders/{id}/cancellation', p)
+    p = re.sub(r'/slot/carousel/[^/]+', '/slot/carousel/{activity_code}', p)
+    p = re.sub(r'^/bff/promotion/coupons/(?!v2$|card$|products$)[^/]+$',
+               '/bff/promotion/coupons/{code}', p)
     return p
 
 
@@ -341,6 +407,8 @@ def generate_authorization(method, path, query_string, headers, date, sign_key,
         headers: 包含所有签名参数的字典
         date: GMT 格式时间字符串
         sign_key: HMAC 签名密钥
+        ak: 可选，签名串里的 AK（默认 native V4AK；H5 web 请求传 WEB_V4AK）
+        signed_headers: 可选，参与签名的头顺序（默认 SIGNED_HEADERS；web 传 WEB_SIGNED_HEADERS）
 
     Returns:
         完整的 authorization 字符串
@@ -516,6 +584,88 @@ def build_headers(token, sid='', body=None, method='GET', path='/', query_params
     result['x-b3-traceid'] = uuid.uuid4().hex.upper()
     result['x-b3-spanid'] = uuid.uuid4().hex[:16].upper()
 
+    return result
+
+
+def build_web_headers(sid, body='', method='GET', path='/', query_params=None,
+                      d='', st=None, nonce=None, sec_verify=''):
+    """构建 H5 WebView 请求头（web 签名，2026-12-21 抓包 flows_261221-1005 实测）
+
+    与 native build_headers 的差异（全部来自抓包，已验签）：
+      - AK/SK 用 CLIENT_PROFILE.web_v4ak / web_v4sk；签名头顺序 WEB_SIGNED_HEADERS（无 p，多 hct/hv）
+      - ct=web_ct、v=web_version、language=zh、hct=client_type、hv=version、token 为空
+      - sid 同时放 header 和 query（调用方把 sid 放进 query_params）
+      - 多 request-timestamp（毫秒）、origin/referer 指向 cdn.mcd.cn 活动页
+      - d 头直接复用 native 设备 d（H5 通过 SMSdk.getDeviceId() 拿到的就是同一个值）
+    注意：x-mcd-sec-verify 不参与签名；420 过滑块后重发时传 sec_verify。
+    """
+    if not (CLIENT_PROFILE.web_v4ak and CLIENT_PROFILE.web_v4sk):
+        raise ValueError(f'客户端版本 {CLIENT_PROFILE.version!r} 未配置 H5 web 签名密钥')
+    date = formatdate(timeval=None, localtime=False, usegmt=True)
+
+    # 参与签名的头（值必须与最终下发的头一致）
+    signed = {
+        'ct': CLIENT_PROFILE.web_ct,
+        'language': 'zh',
+        'sid': sid,
+        'sv': 'v4',
+        'token': '',
+        'v': CLIENT_PROFILE.web_version,
+        'x-mcd-gw-v': '1',
+        'hct': CLIENT_PROFILE.client_type,
+        'hv': CLIENT_PROFILE.version,
+    }
+
+    query_string = ''
+    if query_params:
+        sorted_params = sorted(query_params.items())
+        query_string = '&'.join([f"{k}={quote(str(v), 'utf-8')}" for k, v in sorted_params])
+
+    authorization = generate_authorization(method, path, query_string, signed, date,
+                                           CLIENT_PROFILE.web_v4sk,
+                                           signed_headers=WEB_SIGNED_HEADERS,
+                                           v4ak=CLIENT_PROFILE.web_v4ak)
+
+    body_str = body if body else ''
+    x_hmac_digest = generate_x_hmac_digest(body_str, CLIENT_PROFILE.web_v4sk)
+
+    d = d or _active_d.get()
+    now_ms = int(time.time() * 1000)
+    st_val = str(st if st is not None else int(time.time()))
+    nonce_val = str(nonce) if nonce is not None else f"{now_ms}{random.randint(100000, 999999)}"
+    trace_id = uuid.uuid4().hex.upper()
+
+    result = {
+        'Host': urlsplit(API_BASE).netloc,
+        'hct': signed['hct'],
+        'hv': signed['hv'],
+        'sid': sid,
+        'origin': WEB_ORIGIN,
+        'referer': WEB_REFERER,
+        'language': signed['language'],
+        'ct': signed['ct'],
+        'v': signed['v'],
+        'sv': signed['sv'],
+        'x-mcd-gw-v': signed['x-mcd-gw-v'],
+        'token': '',
+        'user-agent': CLIENT_PROFILE.user_agent,
+        'accept': 'application/json, text/plain, */*',
+        'accept-language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+        'x-requested-with': 'com.mcdonalds.gma.cn',
+        'authorization': authorization,
+        'x-hmac-digest': x_hmac_digest,
+        'st': st_val,
+        'nonce': nonce_val,
+        'request-timestamp': str(now_ms),
+        'x-b3-traceid': trace_id,
+        'x-b3-spanid': trace_id[:16],
+    }
+    if body_str:
+        result['Content-Type'] = 'application/json'
+    if d:
+        result['d'] = d
+    if sec_verify:
+        result['x-mcd-sec-verify'] = sec_verify
     return result
 
 
@@ -2398,3 +2548,651 @@ def mimic_launch(token, sid, city_code='', store_code='', lat=None, lng=None,
     success = total > 0 and ok_n > 0
     return success, stat, 'mimic %s %d/%d ok, skipped=%d, %.1fs' % (
         profile, ok_n, total, stat.get('skipped', 0), stat.get('elapsed', 0))
+
+
+# ==================== 查询类接口（2026-12-18 文档 + 真机抓包对照新增） ====================
+# 来源：M记查询类接口文档.md + flows_261218-1351 / 1315 / flows_261217-16 原生请求（ct=102）。
+# 全部只读，只返回接口原始 data（不做字段裁剪/解析），风格与 get_coupons_card 等一致。
+# 场景头由 BIZ_MAP 按 path 自动对齐；个别真机不带场景头的 GET 显式传空。
+
+def get_coupon_book(token, sid, is_promoter=0, order_mode='', scene='3', proxies=None):
+    """GET /bff/promotion/coupons/v2 —— 查券包（普通券/充值卡/麦金卡/权益卡，场景头 100, 201 / 1011, 1013）"""
+    params = {'isPromoter': str(is_promoter), 'orderMode': str(order_mode), 'scene': str(scene)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/promotion/coupons/v2', query_params=params)
+    url = f'{API_BASE}/bff/promotion/coupons/v2'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_coupon_detail(token, sid, coupon_code, coupon_id='', scene='0', proxies=None):
+    """GET /bff/promotion/coupons/{couponCode} —— 单张券详情（真机无场景头，query 带 couponId + scene=0）"""
+    path = f'/bff/promotion/coupons/{coupon_code}'
+    params = {'couponId': str(coupon_id), 'scene': str(scene)}
+    headers = build_headers(token, sid=sid, body='', method='GET', path=path, query_params=params)
+    url = f'{API_BASE}{path}'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_wallet_balance(token, sid, proxies=None):
+    """GET /bff/member/mwallet/balance —— 钱包余额（无参数，场景头 501/1006）"""
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/member/mwallet/balance')
+    url = f'{API_BASE}/bff/member/mwallet/balance'
+    return make_request('GET', url, headers, proxies=proxies)
+
+
+def get_msg_box_list(token, sid, page=1, size=10, category='1', proxies=None):
+    """GET /mc/api/msg/box/list —— 消息盒子分页（场景头 201/1055）
+
+    category: 1 服务通知 / 2 优惠活动 / 3 积分通知
+    """
+    params = {'page': str(page), 'size': str(size), 'category': str(category)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/mc/api/msg/box/list', query_params=params)
+    url = f'{API_BASE}/mc/api/msg/box/list'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_need_invoice_count(token, sid, page=1, size=10, proxies=None):
+    """GET /bff/order/orders/needInvoice —— 可开票订单分页（场景头 201/1083）"""
+    params = {'page': str(page), 'size': str(size)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/order/orders/needInvoice', query_params=params)
+    url = f'{API_BASE}/bff/order/orders/needInvoice'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_orders_page(token, sid, order_category_id='0', page=1, proxies=None):
+    """GET /bff/order/orders?orderCategoryId=0&page=1 —— 订单列表（平铺 list）
+
+    真机该 GET 不带 biz 场景头（与同 path 的 POST 提单 202/1012 不同），这里显式传空覆盖 BIZ_MAP。
+    与已有 get_order_list（POST /bff/order/orders/list，cursor 分页）互补。
+    """
+    params = {'orderCategoryId': str(order_category_id), 'page': str(page)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/order/orders', query_params=params,
+                            biz_scenario='', biz_from='')
+    url = f'{API_BASE}/bff/order/orders'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_order_category(token, sid, proxies=None):
+    """GET /bff/order/orders/category?v=1 —— 订单分类（场景头 202/1002）"""
+    params = {'v': '1'}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/order/orders/category', query_params=params)
+    url = f'{API_BASE}/bff/order/orders/category'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_orders_invoices(token, sid, page=1, size=10, proxies=None):
+    """GET /bff/order/orders/invoices —— 已开票订单分页（场景头 201/1082）"""
+    params = {'page': str(page), 'size': str(size)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/order/orders/invoices', query_params=params)
+    url = f'{API_BASE}/bff/order/orders/invoices'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_member_portal_info(token, sid, scene=1, proxies=None):
+    """GET /bff/member/user/portal/info?scene=1 —— 手机号/meddyId 等账号信息（场景头 201/1029）"""
+    params = {'scene': str(scene)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/member/user/portal/info', query_params=params)
+    url = f'{API_BASE}/bff/member/user/portal/info'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_omm_channel(token, sid, store_code, be_code='', latitude='', longitude='',
+                    mds_store_code=None, proxies=None):
+    """GET /bff/myrewards/api/omm/channel —— 麦金卡/O金会员权益页（无场景头）
+
+    真机样本：beCode=145068802&latitude=31.153754&longitude=121.554937
+             &storeCode=1450688&mdsStoreCode=1450688
+    mds_store_code 未传时默认与 store_code 相同（抓包中两者一致）。
+
+    麦金卡权益全量在此响应 data 里（真机 2026-12-18 1351 包）：
+      - data.userInfo.membershipInValidTime / descList —— 卡有效期（如 2027-01-10 23:59:59）
+      - data.benefitIntroduces[] —— 权益列表：benefitId / benefitName / benefitCount /
+        relatedBenefits[]（titleName、countText 如今日剩N次、introduce/useDesc 权限详情）
+    点进单个权益看剩余次数用 get_benefit_use_detail(benefitId)。
+    """
+    params = {
+        'beCode': str(be_code),
+        'latitude': str(latitude),
+        'longitude': str(longitude),
+        'storeCode': str(store_code),
+        'mdsStoreCode': str(store_code if mds_store_code is None else mds_store_code),
+    }
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/myrewards/api/omm/channel', query_params=params)
+    url = f'{API_BASE}/bff/myrewards/api/omm/channel'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_lottery_point_channel(token, sid, store_code='', style='2', proxies=None):
+    """GET /bff/market/lottery/point/channel?style=2&storeCode= —— 积分抽奖频道/可抽次数（无场景头）"""
+    params = {'style': str(style), 'storeCode': str(store_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/market/lottery/point/channel', query_params=params)
+    url = f'{API_BASE}/bff/market/lottery/point/channel'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_lottery_point_prizes(token, sid, store_code='', activity_code='dtx2', style='1',
+                             proxies=None):
+    """GET /bff/market/lottery/point/prize/list?activityCode=dtx2&style=1&storeCode= —— 抽奖奖品列表（无场景头）"""
+    params = {'activityCode': str(activity_code), 'style': str(style),
+              'storeCode': str(store_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/market/lottery/point/prize/list', query_params=params)
+    url = f'{API_BASE}/bff/market/lottery/point/prize/list'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_points_shop_account(token, sid, point_type='0', proxies=None):
+    """GET /bff/ecmall/points/shop/account?pointType=0 —— 积分商城账户积分（无场景头）"""
+    params = {'pointType': str(point_type)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/ecmall/points/shop/account', query_params=params)
+    url = f'{API_BASE}/bff/ecmall/points/shop/account'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_points_mall_credits(token, sid, city_code, proxies=None):
+    """GET /bff/ecmall/mallPosition/getPointAndCredits?cityCode= —— 积分商城积分/抵用金（无场景头）"""
+    params = {'cityCode': str(city_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/ecmall/mallPosition/getPointAndCredits', query_params=params)
+    url = f'{API_BASE}/bff/ecmall/mallPosition/getPointAndCredits'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_ecmall_detail(token, sid, spu_id, city_code='', shop_id='1', proxies=None):
+    """GET /bff/ecmall/detail/{spuId}?cityCode=&shopId= —— 积分兑换商品详情（场景头 300/1018）"""
+    path = f'/bff/ecmall/detail/{spu_id}'
+    params = {'cityCode': str(city_code), 'shopId': str(shop_id)}
+    headers = build_headers(token, sid=sid, body='', method='GET', path=path, query_params=params)
+    url = f'{API_BASE}{path}'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_point_commodity_list(token, sid, city_code, proxies=None):
+    """GET /bff/market/pointCommodity/list?cityCode= —— 积分商品列表（无场景头）"""
+    params = {'cityCode': str(city_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/market/pointCommodity/list', query_params=params)
+    url = f'{API_BASE}/bff/market/pointCommodity/list'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_gift_pending_list(token, sid, scene=1, proxies=None):
+    """GET /bff/ectrade/gift/pending/list?scene=1 —— 待领取礼品列表（无场景头）"""
+    params = {'scene': str(scene)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/ectrade/gift/pending/list', query_params=params)
+    url = f'{API_BASE}/bff/ectrade/gift/pending/list'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_ectrade_order_list(token, sid, tab_type=1, proxies=None):
+    """GET /bff/ectrade/v2/order/list?tabType=1 —— 电商/权益订单列表（场景头 202/1006）"""
+    params = {'tabType': str(tab_type)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/ectrade/v2/order/list', query_params=params)
+    url = f'{API_BASE}/bff/ectrade/v2/order/list'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_user_prize_list(token, sid, page_num=1, page_size=20, tab_value='', expired='false',
+                        proxies=None):
+    """GET /bff/market/user/prize/list —— 用户奖品列表（无场景头）"""
+    params = {'pageSize': str(page_size), 'pageNum': str(page_num),
+              'tabValue': str(tab_value), 'expired': str(expired)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/market/user/prize/list', query_params=params)
+    url = f'{API_BASE}/bff/market/user/prize/list'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_benefit_use_detail(token, sid, benefit_id, store_code='', proxies=None):
+    """GET /bff/myrewards/benefit/use/detail/{benefitId}?storeCode= —— 麦金卡单个权益使用详情（无场景头）
+
+    benefitId 取 get_omm_channel 响应 data.benefitIntroduces[].benefitId（如 5元福利金=
+    2024102909330100023、9.9元麦咖啡=2024102909301700021、6折早餐=2024102909260900020）。
+    响应 data.useDetails[] 为剩余次数（今日可用次数/今日总次数/到店取餐可用次数），
+    data.buttons[] 为可用入口（到店取餐/麦乐送/未到使用时间）。
+    """
+    path = f'/bff/myrewards/benefit/use/detail/{benefit_id}'
+    params = {'storeCode': str(store_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET', path=path, query_params=params)
+    url = f'{API_BASE}{path}'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+# ==================== 查询/领券类接口（2026-12-21 抓包 flows_261221-1005 新增） ====================
+# 来源：flows_261221-1005.mitm（首页弹窗麦麦省 → H5 活动页查可领券 → 领券 → 加购下单 → 取消）。
+# 原生查询接口只返回接口原始 data；领券两个接口走 H5 web 签名（见 build_web_headers）。
+
+# ---- 原生查询（ct=102，native 签名）----
+
+def get_coupon_products(token, sid, store_code, coupon_code, coupon_id='', promotion_id='',
+                        daypart_codes=None, channel_code='03', order_type=1, order_mode='0',
+                        be_code='', pickup_time_type='', proxies=None):
+    """GET /bff/promotion/coupons/products —— 查某张券可兑换的商品与券后价（场景头 101/1012）
+
+    真机样本：daypartCodes=1&storeCode=1450688&channelCode=03&orderType=1&orderMode=0&beCode=
+             &couponCode=MCD61R00UF6309F56U600&couponId=264B97DB...&promotionId=112023002&pickupTimeType=
+    响应 data.productList[]：productCode/productName/priceInfo.discountPrice(券后价,分)/eatInPrice(原价,分)。
+    couponCode / couponId / promotionId 从券包（get_coupon_book / get_available_coupons）里取。
+    """
+    if daypart_codes is None:
+        daypart_codes = get_current_daypart_code()
+    params = {
+        'daypartCodes': str(daypart_codes),
+        'storeCode': str(store_code),
+        'channelCode': str(channel_code),
+        'orderType': str(order_type),
+        'orderMode': str(order_mode),
+        'beCode': str(be_code),
+        'couponCode': str(coupon_code),
+        'couponId': str(coupon_id),
+        'promotionId': str(promotion_id),
+        'pickupTimeType': str(pickup_time_type),
+    }
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/promotion/coupons/products', query_params=params)
+    url = f'{API_BASE}/bff/promotion/coupons/products'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_pin_inprogress(token, sid, proxies=None):
+    """GET /bff/order/pin/inprogress —— 进行中的拼单（无参数，无场景头）"""
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/order/pin/inprogress')
+    url = f'{API_BASE}/bff/order/pin/inprogress'
+    return make_request('GET', url, headers, proxies=proxies)
+
+
+def get_ectrade_exchange_latest(token, sid, scene=1, proxies=None):
+    """GET /bff/ectrade/order/exchangeRecord/latest?scene=1 —— 商城最新兑换记录（无场景头）"""
+    params = {'scene': str(scene)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/ectrade/order/exchangeRecord/latest', query_params=params)
+    url = f'{API_BASE}/bff/ectrade/order/exchangeRecord/latest'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_ecmall_aggregation_spu(token, sid, city_code, proxies=None):
+    """GET /bff/ecmall/aggregation/spu/list?cityCode= —— 积分商城聚合推荐商品（无场景头）"""
+    params = {'cityCode': str(city_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/ecmall/aggregation/spu/list', query_params=params)
+    url = f'{API_BASE}/bff/ecmall/aggregation/spu/list'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_ecmall_groupbuy(token, sid, city_code, proxies=None):
+    """GET /bff/ecmall/mallPosition/getGroupBuy?cityCode= —— 积分商城拼团/活动楼层（无场景头）"""
+    params = {'cityCode': str(city_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/ecmall/mallPosition/getGroupBuy', query_params=params)
+    url = f'{API_BASE}/bff/ecmall/mallPosition/getGroupBuy'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_ecmall_feeds(token, sid, city_code, proxies=None):
+    """GET /bff/ecmall/v2/feeds?cityCode= —— 积分商城商品流（无场景头）"""
+    params = {'cityCode': str(city_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/ecmall/v2/feeds', query_params=params)
+    url = f'{API_BASE}/bff/ecmall/v2/feeds'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_ecmall_welfare(token, sid, city_code, proxies=None):
+    """GET /bff/ecmall/mallPosition/getWelfare?cityCode= —— 积分商城福利专区（无场景头）"""
+    params = {'cityCode': str(city_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/ecmall/mallPosition/getWelfare', query_params=params)
+    url = f'{API_BASE}/bff/ecmall/mallPosition/getWelfare'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_nearby_menu_stores(token, sid, latitude, longitude, be_type='2', order_type=2,
+                           proxies=None):
+    """GET /bff/store/menu/nearby/stores —— 点餐页附近门店（无场景头）
+
+    真机样本：latitude=31.153754&longitude=121.554936&beType=2&orderType=2
+    """
+    params = {'latitude': str(latitude), 'longitude': str(longitude),
+              'beType': str(be_type), 'orderType': str(order_type)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/store/menu/nearby/stores', query_params=params)
+    url = f'{API_BASE}/bff/store/menu/nearby/stores'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_lottery_point_carousel(token, sid, activity_code='dtx2', proxies=None):
+    """GET /bff/market/lottery/point/slot/carousel/{activityCode}?activityCode= —— 抽奖中奖轮播（无场景头）
+
+    真机样本：activityCode=dtx2 / 269t，路径和 query 都带 activityCode。
+    """
+    path = f'/bff/market/lottery/point/slot/carousel/{activity_code}'
+    params = {'activityCode': str(activity_code)}
+    headers = build_headers(token, sid=sid, body='', method='GET', path=path, query_params=params)
+    url = f'{API_BASE}{path}'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_ecmall_detail_spec(token, sid, spu_id, shop_id='1', proxies=None):
+    """GET /bff/ecmall/detail/spec/{spuId}?shopId= —— 积分商城商品规格/SKU 映射（场景头 300/1019）
+
+    真机样本：/bff/ecmall/detail/spec/18526?shopId=1（早餐卡：月卡 skuId=19304 11.9、双月卡 19.8）
+    响应 data.spec[] 规格项、data.mapping[] 各规格组合对应 skuId/price/stock。
+    """
+    path = f'/bff/ecmall/detail/spec/{spu_id}'
+    params = {'shopId': str(shop_id)}
+    headers = build_headers(token, sid=sid, body='', method='GET', path=path, query_params=params)
+    url = f'{API_BASE}{path}'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def post_ecmall_gift_card_packages(token, sid, spu_ids, proxies=None):
+    """POST /bff/ecmall/gift/card/packages —— 礼品卡/礼品券包装（无场景头）
+
+    真机 body：{"spuIds":[18526]}（18526=早餐卡）；响应 data[] 为可选礼品封面/祝福语方案。
+    spu_ids 可传单个 int/str 或列表。
+    """
+    if isinstance(spu_ids, (str, int)):
+        spu_ids = [spu_ids]
+    body_str = json.dumps({'spuIds': list(spu_ids)}, separators=(',', ':'))
+    headers = build_headers(token, sid=sid, body=body_str, method='POST',
+                            path='/bff/ecmall/gift/card/packages')
+    url = f'{API_BASE}/bff/ecmall/gift/card/packages'
+    return make_request('POST', url, headers, data=body_str, proxies=proxies)
+
+
+def post_ectrade_settle_detail(token, sid, city_code, skus, shop_id='1', scene=1,
+                               spu_main_image='', myl_version=2, proxies=None):
+    """POST /bff/ectrade/settle/detail —— 积分商城下单前结算（场景头 300/''）
+
+    真机 body：{"cityCode":"310100","scene":1,"shopId":"1",
+               "skus":[{"spuId":18526,"skuId":19304,"count":1}],
+               "spuMainImage":"https://...","mylVersion":2}
+    响应 data.detail 含 preCommitNo（下单用）与 goodsDetail 金额明细。
+    skus 传 [{'spuId':..,'skuId':..,'count':1}, ...]。
+    """
+    body_data = {
+        'cityCode': str(city_code),
+        'scene': scene,
+        'shopId': str(shop_id),
+        'skus': skus,
+        'spuMainImage': str(spu_main_image),
+        'mylVersion': myl_version,
+    }
+    body_str = json.dumps(body_data, ensure_ascii=False, separators=(',', ':'))
+    headers = build_headers(token, sid=sid, body=body_str, method='POST',
+                            path='/bff/ectrade/settle/detail')
+    url = f'{API_BASE}/bff/ectrade/settle/detail'
+    return make_request('POST', url, headers, data=body_str, proxies=proxies)
+
+
+def get_ectrade_order_detail(token, sid, order_id, proxies=None):
+    """GET /bff/ectrade/order/detail?orderId= —— 积分商城订单详情（场景头 300/''）
+
+    真机样本：orderId=ECS1230668066521817088（响应含 orderStatus/leftPaySecond/goods[]）。
+    """
+    params = {'orderId': str(order_id)}
+    headers = build_headers(token, sid=sid, body='', method='GET',
+                            path='/bff/ectrade/order/detail', query_params=params)
+    url = f'{API_BASE}/bff/ectrade/order/detail'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_order_cancellation(token, sid, order_id, proxies=None):
+    """GET /bff/order/orders/{id}/cancellation —— 取订单取消原因列表（场景头 202/1003）
+
+    响应 data.applyResult + data.cancelReasonList[]（code/reason/needRemark）。
+    """
+    path = f'/bff/order/orders/{order_id}/cancellation'
+    headers = build_headers(token, sid=sid, body='', method='GET', path=path)
+    url = f'{API_BASE}{path}'
+    return make_request('GET', url, headers, proxies=proxies)
+
+
+def cancel_order(token, sid, order_id, cancel_reason_code='2', proxies=None):
+    """PUT /bff/order/orders/{id}/cancellation —— 取消订单（场景头 202/1033）
+
+    真机 body：{"cancelReasonCode":"2"}（2=重复下单，原因码见 get_order_cancellation）。
+    与同 path 的 GET(202/1003) 场景头不同，这里显式传 202/1033 覆盖 BIZ_MAP。
+    """
+    path = f'/bff/order/orders/{order_id}/cancellation'
+    body_str = json.dumps({'cancelReasonCode': str(cancel_reason_code)}, separators=(',', ':'))
+    headers = build_headers(token, sid=sid, body=body_str, method='PUT', path=path,
+                            biz_scenario='202', biz_from='1033')
+    url = f'{API_BASE}{path}'
+    return make_request('PUT', url, headers, data=body_str, proxies=proxies)
+
+
+# ---- 领券（H5 web 签名，活动页 cdn.mcd.cn/cms/pages/memberdayAPP.html）----
+
+# ---- 数美 SMVdataSDK（H5 web vdata）纯 Python 复刻 ----
+# 来源：活动页 cdn.mcd.cn/cms/pages/memberdayAPP.html 内联
+#   window.SMVdataSDK.init({publicKey:"MIGf..."})  +  img.mcd.cn/gallery/43238eb2fdb48bee.js（SDK 本体）
+# 2026-12-21 逐字节对齐验证：同一 uuid/事件序列下 Python 输出与 Node 执行原 SDK 的 data 完全一致。
+#   init: uuid = JS Math.random 版 v4；priId = md5(uuid)[:16]；ep = JSEncrypt.encryptLong(uuid)
+#   getVdata: data = hex(AES-128-CBC(ZeroPadding)(btoa(String(pako.gzip(JSON.stringify(events))))))
+#             key = priId(utf8)，iv = '0102030405060708'（注意 String(Uint8Array) 是逗号分隔十进制字节串）
+WEB_VDATA_PUBLIC_KEY = (
+    'MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCAlw8ebprQJZ+ZrO7cZ+uoOH6n3sC1ZY2E1vqipxLrOrEGFFWFvymy'
+    'hmiD4jlNmI0eZsIxO/NJDhTLn35qHyGAT7VFn+lD2Qnjd3gu8Y0av1trny7DeMEAyyEZPT/JJSN1BLaLGERbYGOwD5'
+    'ujqqoB1hWbRuT41FoIl9KXfGAm4wIDAQAB'
+)
+WEB_VDATA_VERSION = '1.0.0'
+WEB_VDATA_AES_IV = b'0102030405060708'
+
+
+def _js_uuid_v4():
+    """复刻 SDK 的 uuid 生成：'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, Math.random)"""
+    hex_chars = '0123456789abcdef'
+    out = []
+    for ch in 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx':
+        if ch == 'x':
+            out.append(hex_chars[random.randint(0, 15)])
+        elif ch == 'y':
+            out.append(hex_chars[(random.randint(0, 15) & 0x3) | 0x8])
+        else:
+            out.append(ch)
+    return ''.join(out)
+
+
+def _rsa_encrypt_long_jsencrypt(text, public_key_b64):
+    """复刻 JSEncrypt.encryptLong：RSAES-PKCS1-v1_5，超长分段（每段 key_bytes-11）后各段 base64 拼接。"""
+    key = RSA.import_key(base64.b64decode(public_key_b64))
+    cipher = PKCS1_v1_5.new(key)
+    chunk_size = key.size_in_bytes() - 11
+    return ''.join(
+        base64.b64encode(cipher.encrypt(text[i:i + chunk_size].encode('utf-8'))).decode('ascii')
+        for i in range(0, len(text), chunk_size)
+    )
+
+
+def _web_vdata_touch_event(event_type, timestamp, x, y, url, seq,
+                           radius_x=1.0, radius_y=1.0, force=1.0):
+    """单条 touch 事件（字段与顺序对齐 SMVdataSDK._0x48ad12 采集的对象）。"""
+    return {
+        'event': event_type,
+        'timestamp': timestamp,
+        'url': url,
+        'screenX': x,
+        'screenY': y,
+        'clientX': x,
+        'clientY': y,
+        'pageX': x,
+        'pageY': y,
+        'identifier': 0,
+        'radiusX': radius_x,
+        'radiusY': radius_y,
+        'rotationAngle': 0,
+        'target': {},
+        'force': force,
+        'seq': seq,
+    }
+
+
+def _build_web_vdata_events(url=WEB_REFERER, screen=(360, 800), now_ms=None):
+    """构造一次移动端 WebView 点击「领取」按钮的 touch 轨迹（touchstart → touchmove×N → touchend）。
+
+    SDK 只监听 touchstart/touchmove/touchend 与 mousedown/mouseup（无 mousemove），
+    真实 WebView 点击按钮时 click 回调里 getVdata() 前已产生 touchstart/touchend 记录。
+    """
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    sw, sh = screen
+    x = random.randint(int(sw * 0.35), int(sw * 0.65))
+    y = random.randint(int(sh * 0.45), int(sh * 0.65))
+    rx = round(random.uniform(2.0, 6.0), 1)
+    ry = round(random.uniform(2.0, 6.0), 1)
+    force = round(random.uniform(0.6, 1.0), 2)
+
+    ts = now - random.randint(300, 600)
+    events = [_web_vdata_touch_event('touchstart', ts, x, y, url, 0, rx, ry, force)]
+    seq = 1
+    for _ in range(random.randint(1, 3)):
+        ts += random.randint(16, 60)
+        x += random.randint(-3, 3)
+        y += random.randint(-3, 3)
+        events.append(_web_vdata_touch_event('touchmove', ts, x, y, url, seq, rx, ry, force))
+        seq += 1
+    ts += random.randint(30, 120)
+    events.append(_web_vdata_touch_event('touchend', ts, x, y, url, seq, rx, ry, force))
+    return events
+
+
+def _encode_web_vdata_data(pri_id, events):
+    """复刻 SMVdataSDK._0x275db4：events → JSON → pako.gzip → btoa(String(bytes)) → AES-CBC → hex。"""
+    payload = json.dumps(events, ensure_ascii=False, separators=(',', ':'))
+    compressor = zlib.compressobj(6, zlib.DEFLATED, 31)
+    gz = bytearray(compressor.compress(payload.encode('utf-8')) + compressor.flush())
+    # 对齐 pako.gzip 固定头（XFL=0, OS=3），deflate 流本身与 zlib level 6 一致
+    gz[8] = 0x00
+    gz[9] = 0x03
+    # JS 里 String(Uint8Array) 得到逗号分隔的十进制字节串，btoa 对它做 base64
+    byte_str = ','.join(str(b) for b in gz)
+    b64 = base64.b64encode(byte_str.encode('ascii')).decode('ascii')
+    # CryptoJS ZeroPadding：补 0 到 16 字节倍数，恰好对齐时不补整块
+    padded = b64 + '\x00' * ((-len(b64)) % 16)
+    cipher = AES.new(pri_id.encode('ascii'), AES.MODE_CBC, WEB_VDATA_AES_IV)
+    return cipher.encrypt(padded.encode('ascii')).hex()
+
+
+def get_web_vdata(sid='', token='', d='', proxies=None, events=None):
+    """生成 H5 领券接口所需的 web vdata（纯 Python 复刻数美 SMVdataSDK.getVdata()）。
+
+    领券 POST /bff/member/coupon/bind 的 body 必须带 vdata（抓包 flows_261221-1005 #146）：
+      {"type": "web", "ep": "<172字符 RSA 密文>", "version": "1.0.0", "data": "<hex>"}
+    ep：页面加载时 SMVdataSDK.init({publicKey}) 用 RSA PKCS1v15 加密随机 uuid（每次 init 换新）；
+    data：hex(AES-128-CBC(key=md5(uuid)[:16], iv='0102030405060708', ZeroPadding)(
+          base64(','.join(十进制字节 of gzip(JSON.stringify(touch_events))))))，
+          每次 getVdata() 后事件数组清空，但同一页面会话 ep 不变。
+
+    本实现每次调用生成一套新的 uuid/ep（等价于新开一次活动页），并模拟一次点击领券按钮的
+    touch 轨迹；服务端解密 ep 得 uuid → 取 md5 前 16 位作 key 解 data → 拿到事件列表。
+    与浏览器原 SDK 的编码链已逐字节验证一致；sid/token/d/proxies 仅为保持调用签名统一，
+    SMVdataSDK 本身不依赖登录态与设备 d。注意：本函数返回 dict|None，不是 (success,data,msg)
+    三元组，不能直接走 mcd_server 通用路由 /api/mcd/get_web_vdata（由 bind_coupons 内部调用）。
+
+    Args:
+        events: 可选，自定义事件列表（如需要复现鼠标 mousedown/mouseup 轨迹）；默认生成 touch 轨迹。
+    Returns:
+        dict | None: {'type': 'web', 'ep': ..., 'version': '1.0.0', 'data': ...}；失败返回 None
+    """
+    try:
+        pri_uuid = _js_uuid_v4()
+        pri_id = hashlib.md5(pri_uuid.encode('utf-8')).hexdigest()[:16]
+        ep = _rsa_encrypt_long_jsencrypt(pri_uuid, WEB_VDATA_PUBLIC_KEY)
+        if not ep:
+            return None
+        if events is None:
+            events = _build_web_vdata_events()
+        data = _encode_web_vdata_data(pri_id, events)
+        return {'type': 'web', 'ep': ep, 'version': WEB_VDATA_VERSION, 'data': data}
+    except Exception as e:
+        log_info(f'[get_web_vdata] 生成 web vdata 失败: {e}')
+        return None
+
+
+def get_claimable_coupons(token, sid, page_id='4R4AQAPr', city_code='310100',
+                          put_channel='03', current_channel='03', d='', proxies=None):
+    """GET /bff/member/page/coupon/customer/getable —— 查活动页可领券（H5 web 签名，无场景头）
+
+    2026-12-21 抓包 flows_261221-1005 #115：
+      query: putChannel=03&pageId=4R4AQAPr&cityCode=310100&sid=...&currentChannel=03
+      头：ct=10 / v=1.5.0.1 / language=zh / hct=102 / hv=7.0.45.1 / token 空，
+          sid 同时在 query 与 header；d 复用 native 设备 d（未传则取当前请求上下文 d）。
+    响应 data.total、data.oneClickActionText（一键领取/已领取）、data.groups[].modules[].coupons[]
+    （couponId/couponCode/status/statusCalendarText/label/validateStartTime/validateEndTime 等；
+      status=1 可领取，status=2 已领取）。
+    token 参数仅为与服务端通用路由统一签名保留，web 请求头里 token 为空。
+    """
+    params = {
+        'putChannel': str(put_channel),
+        'pageId': str(page_id),
+        'cityCode': str(city_code),
+        'sid': sid,
+        'currentChannel': str(current_channel),
+    }
+    headers = build_web_headers(sid=sid, body='', method='GET', d=d,
+                                path='/bff/member/page/coupon/customer/getable',
+                                query_params=params)
+    url = f'{API_BASE}/bff/member/page/coupon/customer/getable'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def bind_coupons(token, sid, coupons, page_id='4R4AQAPr', city_code='310100',
+                 channel_code='03', current_channel='03', vdata=None, sec_verify='',
+                 d='', proxies=None):
+    """POST /bff/member/coupon/bind —— 领取活动页券（H5 web 签名，无场景头）
+
+    2026-12-21 抓包 flows_261221-1005 #146/#175：
+      body: {"channelCode":"03","coupons":[{"couponId":"...","bizId":"",
+             "receiveQuantity":1,"newUserFlag":0}],"pageId":"4R4AQAPr",
+             "cityCode":"310100","currentChannel":"03","vdata":{...}}
+      coupons 传 couponId 字符串列表（如 ['0D94B792...']）或完整 dict 列表。
+      vdata: H5 的 SMVdataSDK 生成的 web 指纹 {type:'web', ep, version:'1.0.0', data}；
+             不传（None）时会尝试调用 get_web_vdata() 生成；若仍为 None 则原样不带该字段。
+      首次调用常返回 420 + data.securityContext{punishId,verifySdk}（keep_data=True 已保留），
+      过滑块后把 base64("punishId;verifySdk;毫秒ts;rid") 作为 sec_verify 重发（同 IP/同代理）。
+    返回 (success, data, message)；失败时 data 可能是 securityContext。
+    """
+    normalized = []
+    for c in coupons or []:
+        if isinstance(c, dict):
+            item = {'couponId': str(c.get('couponId', '')), 'bizId': str(c.get('bizId', '')),
+                    'receiveQuantity': int(c.get('receiveQuantity', 1)),
+                    'newUserFlag': int(c.get('newUserFlag', 0))}
+        else:
+            item = {'couponId': str(c), 'bizId': '', 'receiveQuantity': 1, 'newUserFlag': 0}
+        normalized.append(item)
+
+    if vdata is None:
+        try:
+            vdata = get_web_vdata(sid=sid, token=token, d=d, proxies=proxies)
+        except Exception:
+            vdata = None
+
+    body_data = {
+        'channelCode': str(channel_code),
+        'coupons': normalized,
+        'pageId': str(page_id),
+        'cityCode': str(city_code),
+        'currentChannel': str(current_channel),
+    }
+    if vdata:
+        body_data['vdata'] = vdata
+    body_str = json.dumps(body_data, ensure_ascii=False, separators=(',', ':'))
+
+    headers = build_web_headers(sid=sid, body=body_str, method='POST', d=d,
+                                path='/bff/member/coupon/bind', sec_verify=sec_verify)
+    url = f'{API_BASE}/bff/member/coupon/bind'
+    return make_request('POST', url, headers, data=body_str, proxies=proxies, keep_data=True)

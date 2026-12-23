@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-验证码(数美滑块)登录 worker —— 常驻消费 Redis 队列，用 DrissionPage 自动过滑块并触发发码。
+验证码(数美滑块)登录 worker —— 常驻消费 Redis 队列，自动过滑块并触发发码。
+默认 get_pass_rid 走纯 Python HTTP 协议（requests + ddddocr），不启动浏览器；
+旧版 DrissionPage 实现保留为 get_pass_rid_chrome（备用/兜底）。
 
 流程(方案①，worker 全包)：
   BLPOP mcd:captcha:login_queue 取 {phone, city, force_new_device}
    → LoginManager 取/建 token(存 Redis，供 verify 复用)
    → 直连/代理 发 sms/send
        · 200          → 无滑块，直接标 code_sent
-       · 420          → DrissionPage 自动过滑块拿 PASS rid → 拼 x-mcd-sec-verify 重发 → 200 标 code_sent
+       · 420          → get_pass_rid 过滑块拿 PASS rid → 拼 x-mcd-sec-verify 重发 → 200 标 code_sent
        · 其它(如707053) → 标 failed
    → 写 mcd:captcha:status:{phone}
   不做登录(登录仍由人工填 code 走 mcd_server /api/login/verify)。
 
-依赖 DrissionPage/ddddocr，用 venv 跑：
+依赖 ddddocr + pycryptodome（get_pass_rid_chrome 另需 DrissionPage），用 venv 跑：
   /Users/houjie/venv/python3-forcrawl/bin/python captcha_login_worker.py [--show|--headless]
-  浏览器默认按 hostname：本机开发有头(方便看)、线上服务器无头；--show 强制有头，--headless 强制无头
+  浏览器相关参数仅对 get_pass_rid_chrome 生效：本机开发有头、线上服务器无头；--show/--headless 强制覆盖
 """
 import io
 import os
@@ -27,6 +29,7 @@ import time
 import shutil
 import base64
 import random
+import string
 import tempfile
 import traceback
 from urllib.parse import urlparse
@@ -34,6 +37,7 @@ from urllib.parse import urlparse
 import redis
 import requests
 from PIL import Image
+from Crypto.Cipher import DES
 from DrissionPage import ChromiumPage, ChromiumOptions
 from DrissionPage._units.actions import Actions
 from ddddocr import DdddOcr
@@ -520,7 +524,211 @@ def resolve_browser_path():
     return None, 'Chrome(自动查找)'
 
 
+# ---------- 数美滑块纯 Python(HTTP 协议直连，不依赖浏览器) ----------
+SM_BASE = 'https://captcha1.fengkongcloud.cn'
+SM_IMG_BASE = 'https://castatic.fengkongcloud.com'
+SM_SDKVER = '1.1.3'
+SM_RVERSION = '1.0.4'
+SM_APPID = 'default'
+SM_CHANNEL = 'DEFAULT'
+SM_LANG = 'zh-cn'
+SM_PROTOCOL = '211'
+SM_UA = ('Mozilla/5.0 (Linux; Android 10; Pixel Build/QP1A.190711.020; wv) '
+         'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/74.0.3729.186 '
+         'Mobile Safari/537.36mcd-android')
+SM_HEADERS = {
+    'User-Agent': SM_UA,
+    'Accept': '*/*',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Accept-Encoding': 'gzip, deflate',
+    'Origin': 'https://cdn.mcd.cn',
+    'Referer': 'https://cdn.mcd.cn/cms/pages/memberdayAPP.html?envH=r2',
+    'X-Requested-With': 'com.mcdonalds.gma.cn',
+    'Connection': 'keep-alive',
+}
+# fverify 密文字段 → DES-ECB 8 位 ASCII 密钥（base64(DES_ECB(key, ZeroPadding(明文)))）
+_SM_DES_KEYS = {
+    'gc': 'adc25169',   # appId
+    'an': '0473d456',   # channel
+    'tw': 'e33303fd',   # lang
+    'tp': 'b1171baf',   # getSafeParams
+    'pj': '08d172c8',   # trueWidth
+    'fd': 'fffdffdf',   # trueHeight
+    'hb': 'e3591ad3',   # 滑动总时长 ms
+    'bu': '04dcc44a',   # mouseEndX / trueWidth
+    'tc': '3e6f14f8',   # 鼠标轨迹 JSON
+    'gf': 'dcc5a733',   # 控制台标记
+    'hs': '61eff6d5',   # runBotDetection
+    'cj': '1c567aef',   # -1
+}
+
+
+def _sm_des_b64(plain, key):
+    """数美 fverify 字段加密：DES-ECB + ZeroPadding + base64（非随机 IV）。"""
+    if not isinstance(plain, str):
+        plain = json.dumps(plain, separators=(',', ':'))
+    p = plain.encode('utf-8')
+    if len(p) % 8:
+        p += b'\x00' * (8 - len(p) % 8)
+    return base64.b64encode(DES.new(key.encode('ascii'), DES.MODE_ECB).encrypt(p)).decode('ascii')
+
+
+def _sm_uuid():
+    """captchaUuid：14 位时间戳 + 16 位随机字母数字。"""
+    chars = string.ascii_letters + string.digits
+    return time.strftime('%Y%m%d%H%M%S') + ''.join(random.choice(chars) for _ in range(16))
+
+
+def _sm_parse_jsonp(text):
+    m = re.search(r'^[^(]*\((.*)\)\s*;?\s*$', text, re.S)
+    return json.loads(m.group(1) if m else text)
+
+
+def _sm_make_tracks(total_ms, end_x):
+    """生成 fverify 的 tc 轨迹 [[x,y,t_ms],...]：~100ms 采样、S 型加减速、y 轻微抖动。"""
+    tracks = []
+    n = max(10, total_ms // 100)
+    pts = []
+    for i in range(n + 1):
+        p = i / n
+        s = p * p * (3 - 2 * p)
+        jitter = 0 if i in (0, n) else random.uniform(-0.012, 0.012)
+        pts.append(max(0.0, min(1.0, s + jitter)))
+    pts[-1] = 1.0
+    for i in range(n + 1):
+        x = end_x * pts[i] if i else 0.0
+        y = 0.0 if i == 0 else random.uniform(-9, 4)
+        tracks.append([round(x, 2), round(y, 2), i * 100 + (0 if i == 0 else random.randint(-3, 3))])
+    return tracks
+
+
+def _sm_proxy_dict(proxy_parts):
+    """{host,port,user,pwd} → requests 代理字典；无代理返回 None。"""
+    if not proxy_parts or not proxy_parts.get('host'):
+        return None
+    host, port = proxy_parts['host'], proxy_parts.get('port')
+    user, pwd = proxy_parts.get('user'), proxy_parts.get('pwd')
+    if user:
+        from urllib.parse import quote
+        auth = f"{quote(str(user), safe='')}:{quote(str(pwd or ''), safe='')}@"
+    else:
+        auth = ''
+    url = f"http://{auth}{host}:{port}"
+    return {'http': url, 'https': url}
+
+
+def _sm_slide_once(sess, proxies):
+    """纯 HTTP 完成一次：conf → register → 取图 → OCR 缺口 → 造轨迹 → fverify。
+    返回 (risk, rid)。"""
+    cu = _sm_uuid()
+    ts_ms = lambda: f'sm_{int(time.time() * 1000)}'
+    try:
+        sess.get(SM_BASE + '/ca/v1/conf', params={
+            'sdkver': SM_SDKVER, 'captchaUuid': cu, 'callback': ts_ms(),
+            'organization': SM_ORG, 'channel': SM_CHANNEL, 'rversion': SM_RVERSION,
+            'appId': SM_APPID, 'model': 'slide', 'lang': SM_LANG,
+        }, proxies=proxies, timeout=15)
+    except Exception as e:
+        log_info(f"[worker][sm] conf 失败(忽略继续): {str(e)[:120]}")
+    r = sess.get(SM_BASE + '/ca/v1/register', params={
+        'lang': SM_LANG, 'model': 'slide', 'channel': SM_CHANNEL, 'callback': ts_ms(),
+        'rversion': SM_RVERSION, 'appId': SM_APPID, 'organization': SM_ORG,
+        'sdkver': SM_SDKVER, 'data': '{}', 'captchaUuid': cu,
+    }, proxies=proxies, timeout=15)
+    reg = _sm_parse_jsonp(r.text)
+    detail = reg.get('detail') or {}
+    bg_path, fg_path, rid = detail.get('bg'), detail.get('fg'), detail.get('rid')
+    if not (bg_path and fg_path and rid):
+        log_info(f"[worker][sm] register 无 detail: {r.text[:200]}")
+        return None, None
+    bg = sess.get(SM_IMG_BASE + bg_path, headers=IMG_HEADERS, proxies=proxies, timeout=15).content
+    fg = sess.get(SM_IMG_BASE + fg_path, headers=IMG_HEADERS, proxies=proxies, timeout=15).content
+    if not bg or not fg:
+        log_info(f"[worker][sm] 取图失败 bg={len(bg or b'')} fg={len(fg or b'')}")
+        return None, None
+    res = _ocr.slide_match(fg, bg)
+    _tgt = res.get('target') or []
+    gap_x = _tgt[0] if _tgt else res.get('target_x', 0)
+    native_w, native_h = Image.open(io.BytesIO(bg)).size
+    if not native_w or gap_x <= 0:
+        log_info(f"[worker][sm] OCR 异常 target={res.get('target')} native_w={native_w}")
+        return None, None
+    ratio = gap_x / native_w
+    true_w = 255.0
+    true_h = round(true_w * native_h / native_w, 1)
+    end_x = ratio * true_w
+    dur = random.randint(1300, 2300)
+    tracks = _sm_make_tracks(dur, end_x)
+    log_info(f"[worker][sm] gap_x={gap_x}/{native_w} ratio={ratio:.4f} true={true_w}x{true_h} dur={dur}ms steps={len(tracks)}")
+    params = {
+        'organization': SM_ORG,
+        'gc': _sm_des_b64(SM_APPID, _SM_DES_KEYS['gc']),
+        'an': _sm_des_b64(SM_CHANNEL, _SM_DES_KEYS['an']),
+        'tw': _sm_des_b64(SM_LANG, _SM_DES_KEYS['tw']),
+        'tp': _sm_des_b64('11', _SM_DES_KEYS['tp']),
+        'rid': rid,
+        'rversion': SM_RVERSION,
+        'sdkver': SM_SDKVER,
+        'protocol': SM_PROTOCOL,
+        'ostype': 'web',
+        'captchaUuid': cu,
+        'callback': ts_ms(),
+        'bu': _sm_des_b64(repr(ratio), _SM_DES_KEYS['bu']),
+        'tc': _sm_des_b64(json.dumps(tracks, separators=(',', ':')), _SM_DES_KEYS['tc']),
+        'hb': _sm_des_b64(str(dur), _SM_DES_KEYS['hb']),
+        'pj': _sm_des_b64(str(int(true_w)), _SM_DES_KEYS['pj']),
+        'fd': _sm_des_b64(str(true_h), _SM_DES_KEYS['fd']),
+        'act.os': 'web_mobile',
+        'gf': _sm_des_b64('0', _SM_DES_KEYS['gf']),
+        'hs': _sm_des_b64('0', _SM_DES_KEYS['hs']),
+        'cj': _sm_des_b64('-1', _SM_DES_KEYS['cj']),
+    }
+    r = sess.get(SM_BASE + '/ca/v2/fverify', params=params, proxies=proxies, timeout=15)
+    try:
+        j = _sm_parse_jsonp(r.text)
+    except Exception:
+        log_info(f"[worker][sm] fverify 响应解析失败: {r.text[:200]}")
+        return None, None
+    risk = j.get('riskLevel')
+    if risk != 'PASS':
+        log_info(f"[worker][sm] fverify 未通过: {r.text[:200]}")
+    return risk, rid
+
+
 def get_pass_rid(proxy_parts=None, headless=True, max_try=5, on_beat=None, tag='sm'):
+    """纯 Python 过数美滑块，返回 PASS rid；失败返回 None。
+    proxy_parts: {host,port,user,pwd} 或 None（与 punishId 必须同出口）。
+    headless/tag 仅为兼容旧调用签名保留；on_beat 每次尝试上报心跳。"""
+    proxies = _sm_proxy_dict(proxy_parts)
+    log_info(f"[worker] 滑块(纯Python) 代理={proxy_parts.get('host') + ':' + str(proxy_parts.get('port')) if proxy_parts else '直连'} max_try={max_try}")
+    sess = requests.Session()
+    sess.headers.update(SM_HEADERS)
+    deadline = time.time() + 155  # 短效代理 ~180s TTL，留余量
+    try:
+        for i in range(1, max_try + 1):
+            if time.time() > deadline:
+                log_info(f"[worker] 滑块(纯Python) 已达 155s 总时限，停止重试（已尝试 {i - 1} 次）")
+                break
+            if on_beat:
+                try:
+                    on_beat()
+                except Exception:
+                    pass
+            try:
+                risk, rid = _sm_slide_once(sess, proxies)
+            except Exception as e:
+                log_info(f"[worker] 滑动#{i} 异常: {e}\n{traceback.format_exc()}")
+                risk, rid = None, None
+            log_info(f"[worker] 滑动#{i} 轨迹=py risk={risk} rid={rid}")
+            if risk == 'PASS' and rid:
+                return rid
+            time.sleep(0.3)
+        return None
+    finally:
+        sess.close()
+
+
+def get_pass_rid_chrome(proxy_parts=None, headless=True, max_try=5, on_beat=None, tag='sm'):
     """proxy_parts: {host,port,user,pwd} 或 None。
     有账密且 PROXY_BROWSER_AUTH=True → 动态扩展带账密；否则白名单(只用 IP:端口)。
     tag: 失败截图/HTML 文件名前缀（一般传 phone），便于服务器上定位现场。"""
