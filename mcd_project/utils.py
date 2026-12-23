@@ -130,6 +130,16 @@ try:
     _PINYIN_TO_CN = {str(v).lower(): k for k, v in config.REGION_PINYIN.items()}
 except Exception:
     _PINYIN_TO_CN = {}
+# ipinfo 返回英文城市名；REGION_PINYIN 只覆盖业务城市，这里补常用城市便于校对省份冲突场景
+for _en, _cn in {
+    'nanchang': '南昌', 'jiujiang': '九江', 'ganzhou': '赣州', 'wuhan': '武汉',
+    'changsha': '长沙', 'hefei': '合肥', 'zhengzhou': '郑州', 'xian': '西安',
+    'kunming': '昆明', 'guiyang': '贵阳', 'nanning': '南宁', 'taiyuan': '太原',
+    'shenyang': '沈阳', 'changchun': '长春', 'harbin': '哈尔滨', 'qingdao': '青岛',
+    'hangzhou': '杭州', 'lanzhou': '兰州', 'haikou': '海口', 'yinchuan': '银川',
+    'xining': '西宁', 'urumqi': '乌鲁木齐', 'lhasa': '拉萨', 'hohhot': '呼和浩特',
+}.items():
+    _PINYIN_TO_CN.setdefault(_en, _cn)
 
 
 def _to_cn_region(raw: str) -> str:
@@ -177,8 +187,8 @@ def _resolve_exit_city(exit_ip: str) -> None:
         pass
     province = info_prov or api_prov
     if info_prov and api_prov and info_prov != api_prov:
-        # 省份冲突时以 ipinfo 为准，避免 ip-api 把江西移动误标成北京
-        city = info_city or api_city
+        # 省份冲突时以 ipinfo 为准，避免 ip-api 把江西移动误标成北京；城市也不回退到错误的 ip-api 结果
+        city = info_city
     else:
         city = api_city or info_city
     if province in _MUNICIPALITIES:
