@@ -22,7 +22,7 @@ import zlib
 from urllib.parse import quote, urlsplit
 
 import requests
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.utils import formatdate
 from Crypto.Cipher import AES, PKCS1_v1_5
 from Crypto.PublicKey import RSA
@@ -2661,6 +2661,187 @@ def get_member_portal_info(token, sid, scene=1, proxies=None):
                             path='/bff/member/user/portal/info', query_params=params)
     url = f'{API_BASE}/bff/member/user/portal/info'
     return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def get_user_profile(token, sid, proxies=None):
+    """会员档案透传（portal/info）—— 验活 T6 调用的 /api/mcd/get_user_profile 入口。
+
+    2026-12-24 补：验活客户端一直按这个函数名请求，但 mcd_api 里只有
+    get_member_portal_info → 通用路由 404（日志「mcd_server 未提供 profile 透传」），
+    麦金卡状态一直没回写平台。这里直接转发 portal/info，返回结构保持原样：
+      data = {phoneNumber, meddyId, identityName, availablePoints, membershipCode,
+              paidMembershipFlag, membershipValidTime, membershipInValidTime, ...}
+    """
+    return get_member_portal_info(token, sid, scene=1, proxies=proxies)
+
+
+def get_benefit_introduce_detail(token, sid, benefit_code='106', city_code='', proxies=None):
+    """GET /bff/myrewards/benefit/introduce/detail/{benefit_code}?cityCode= —— 会员/O金权益详情。
+
+    2026-12-24 实测（100014 18182902598 广州，有麦金卡）：
+      data.mygoldFlag=True；data.userInfo.tagName='麦金卡'；popLayerDesc='2027-01-07到期'；
+      descList=['您的麦金卡将于2027-01-07到期','2027-01-07']；
+      membershipInValidTime='2027-01-08 00:00:00'（到期日次日 0 点）
+    """
+    path = f'/bff/myrewards/benefit/introduce/detail/{benefit_code}'
+    params = {'cityCode': str(city_code)} if str(city_code or '').strip() else {}
+    headers = build_headers(token, sid=sid, body='', method='GET', path=path, query_params=params)
+    url = f'{API_BASE}{path}'
+    return make_request('GET', url, headers, params=params, proxies=proxies)
+
+
+def _expire_iso_from_text(text):
+    """从文本里抠第一个日期 → 'YYYY-MM-DDT00:00:00+08:00'；没有返回 ''。"""
+    m = re.search(r'(\d{4}-\d{2}-\d{2})', str(text or ''))
+    if not m:
+        return ''
+    return f'{m.group(1)}T00:00:00+08:00'
+
+
+def _store_active_daypart(token, sid, store_code, proxies=None):
+    """GET /bff/store/stores/{store_code} → (当前时段 daypartCode, dayparts, msg)。
+
+    2026-12-24 实测：data.dayparts[].daypartFlag 标识当前时段，daypartCode 1=早餐 8=午餐 4=下午茶 5=夜市 6=宵夜。
+    """
+    path = f'/bff/store/stores/{store_code}'
+    headers = build_headers(token, sid=sid, body='', method='GET', path=path, query_params={})
+    ok, data, msg = make_request('GET', API_BASE + path, headers, params={}, proxies=proxies)
+    if not ok:
+        return '', [], msg
+    dps = (data or {}).get('dayparts') or []
+    active = ''
+    for d in dps:
+        if d.get('daypartFlag'):
+            active = str(d.get('daypartCode') or '')
+            break
+    return active, dps, msg
+
+
+def _menu_breakfast_benefit(token, sid, store_code, daypart_code, proxies=None):
+    """早餐权益：/bff/promotion/coupons/menu/available 里找「早餐6折起」券及当日可用次数。"""
+    params = {
+        'beCode': '', 'beType': '1', 'cardId': '', 'couponChannel': 'menu',
+        'daypartCode': str(daypart_code), 'storeCode': str(store_code), 'orderType': '1',
+    }
+    path = '/bff/promotion/coupons/menu/available'
+    headers = build_headers(token, sid=sid, body='', method='GET', path=path, query_params=params)
+    ok, data, msg = make_request('GET', API_BASE + path, headers, params=params, proxies=proxies)
+    out = {'checked': bool(ok), 'available': False, 'title': '', 'count': 0,
+           'daypart_code': str(daypart_code)}
+    if not ok:
+        out['error'] = str(msg)[:120]
+        return out
+    best = None
+    for tab in (data or {}).get('couponTabList') or []:
+        for group in tab.get('coupons') or []:
+            for c in group.get('coupons') or []:
+                title = str(c.get('title') or '').strip()
+                if '早餐' in title and '折' in title:
+                    try:
+                        cnt = int(c.get('currentDayAvailableCount') or 0)
+                    except (TypeError, ValueError):
+                        cnt = 0
+                    if best is None or cnt > best['count']:
+                        best = {'title': title, 'count': cnt}
+    if best:
+        out.update(available=best['count'] > 0, title=best['title'], count=best['count'])
+    return out
+
+
+def get_member_status(token, sid, city_code='', store_code='', daypart_code='', proxies=None):
+    """会员状态查询（2026-12-24）：麦金卡 + 早餐卡 + 早餐权益 三接口合一。
+
+    1) 麦金卡：/bff/myrewards/benefit/introduce/detail/106?cityCode=
+         取 mygoldFlag / userInfo.tagName / popLayerDesc / descList / membershipInValidTime
+    2) 早餐卡：/bff/promotion/coupons/rightCard/detail/v3?membershipCode=116
+         取 data.title / data.period（period 非空且非 '--' = 有卡；末段日期为到期日）
+    3) 早餐权益（需 store_code）：/bff/store/stores/{store_code} 取当前时段 daypartFlag →
+         /bff/promotion/coupons/menu/available 找「早餐6折起」券与 currentDayAvailableCount
+
+    返回 data（平台口径字段在前，明细在后）：
+      card_type: mcjin / breakfast / both / none
+      vip_status: valid / invalid
+      vip_expire_at: ISO（两卡取较晚到期；都无卡为 ''）
+      mcjin: {has_card, tag_name, expire_at, expire_desc}
+      breakfast: {has_card, title, period, expire_at}
+      breakfast_benefit: {checked, available, title, count, daypart_code}
+      errors: [接口失败说明]
+    """
+    errors = []
+    mcjin = {'has_card': False, 'tag_name': '', 'expire_at': '', 'expire_desc': ''}
+    ok1, data1, msg1 = get_benefit_introduce_detail(token, sid, '106', city_code=city_code, proxies=proxies)
+    if ok1 and isinstance(data1, dict):
+        ui = data1.get('userInfo') or {}
+        tag = str(ui.get('tagName') or '').strip()
+        in_valid = str(ui.get('membershipInValidTime') or '').strip()
+        desc_list = ui.get('descList') or []
+        desc0 = str(desc_list[0]) if desc_list else ''
+        has1 = bool(data1.get('mygoldFlag')) or ('麦金' in tag)
+        mcjin.update({
+            'has_card': has1,
+            'tag_name': tag,
+            'expire_at': _expire_iso_from_text(in_valid) if has1 else '',
+            'expire_desc': str(ui.get('popLayerDesc') or desc0 or '').strip(),
+        })
+    else:
+        errors.append('麦金卡查询失败: ' + str(msg1)[:100])
+
+    breakfast = {'has_card': False, 'title': '', 'period': '', 'expire_at': ''}
+    ok2, data2, msg2 = get_rightcard_detail(token, sid, membership_code='116', proxies=proxies)
+    if ok2 and isinstance(data2, dict):
+        period = str(data2.get('period') or '').strip()
+        has2 = bool(data2.get('has_card'))
+        exp2 = ''
+        if has2:
+            dates = re.findall(r'\d{4}-\d{2}-\d{2}', period)
+            if dates:
+                try:
+                    exp2 = (datetime.strptime(dates[-1], '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%dT00:00:00+08:00')
+                except ValueError:
+                    exp2 = ''
+        breakfast.update({
+            'has_card': has2,
+            'title': str(data2.get('title') or '').strip(),
+            'period': period,
+            'expire_at': exp2,
+        })
+    else:
+        errors.append('早餐卡查询失败: ' + str(msg2)[:100])
+
+    benefit = {'checked': False, 'available': False, 'title': '', 'count': 0,
+               'daypart_code': str(daypart_code or '').strip()}
+    if str(store_code or '').strip():
+        dp = benefit['daypart_code']
+        if not dp:
+            active, _dps, _m = _store_active_daypart(token, sid, store_code, proxies=proxies)
+            dp = active or get_current_daypart_code()
+            benefit['daypart_code'] = dp
+        benefit = _menu_breakfast_benefit(token, sid, store_code, dp, proxies=proxies)
+        benefit['daypart_code'] = dp
+
+    has_m, has_b = mcjin['has_card'], breakfast['has_card']
+    if has_m and has_b:
+        card_type = 'both'
+    elif has_m:
+        card_type = 'mcjin'
+    elif has_b:
+        card_type = 'breakfast'
+    else:
+        card_type = 'none'
+    expires = [x for x in (mcjin['expire_at'], breakfast['expire_at']) if x]
+    out = {
+        'card_type': card_type,
+        'vip_status': 'valid' if (has_m or has_b) else 'invalid',
+        'vip_expire_at': max(expires) if expires else '',
+        'mcjin': mcjin,
+        'breakfast': breakfast,
+        'breakfast_benefit': benefit,
+        'errors': errors,
+    }
+    if not ok1 and not ok2:
+        return False, out, '; '.join(errors) or '会员状态查询失败'
+    msg = f'card_type={card_type} vip_status={out["vip_status"]} expire={out["vip_expire_at"] or "-"}'
+    return True, out, msg
 
 
 def get_omm_channel(token, sid, store_code, be_code='', latitude='', longitude='',
