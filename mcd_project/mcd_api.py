@@ -2776,12 +2776,19 @@ def get_member_status(token, sid, city_code='', store_code='', daypart_code='', 
         in_valid = str(ui.get('membershipInValidTime') or '').strip()
         desc_list = ui.get('descList') or []
         desc0 = str(desc_list[0]) if desc_list else ''
-        has1 = bool(data1.get('mygoldFlag')) or ('麦金' in tag)
+        # ⚠️ mygoldFlag 不能单独判断：非麦金账号（积分会员）也返回 True（只是展示入口）
+        # 实测 18699115866（早餐卡，积分会员）：mygoldFlag=True / tagName='积分会员' /
+        # membershipInValidTime=None / memberFlag=1；麦金号：tagName='麦金卡' / memberFlag=2 / 有到期时间
+        try:
+            member_flag = int(ui.get('memberFlag') or 0)
+        except (TypeError, ValueError):
+            member_flag = 0
+        has1 = ('麦金' in tag) and (bool(in_valid) or member_flag == 2)
         mcjin.update({
             'has_card': has1,
             'tag_name': tag,
             'expire_at': _expire_iso_from_text(in_valid) if has1 else '',
-            'expire_desc': str(ui.get('popLayerDesc') or desc0 or '').strip(),
+            'expire_desc': str(ui.get('popLayerDesc') or desc0 or '').strip() if has1 else '',
         })
     else:
         errors.append('麦金卡查询失败: ' + str(msg1)[:100])
