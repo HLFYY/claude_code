@@ -1769,9 +1769,9 @@ def universal_mcd_api(function_name):
             mcd_api.set_active_d(params['d'])
             # 新造的 D 先老化几秒再用，避免刚出生的设备立刻领券被判环境异常(706190)
             try:
-                d_age = float(os.getenv("MCD_D_AGE_SECONDS", "8"))
+                d_age = float(os.getenv("MCD_D_AGE_SECONDS", "30"))
             except Exception:
-                d_age = 8.0
+                d_age = 30.0
             if d_age > 0:
                 time.sleep(d_age)
             app.logger.info(f"[bind_coupons] {phone} 凭证无d，已用本次出口代理现造D len={len(params['d'])}")
