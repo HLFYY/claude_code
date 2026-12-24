@@ -1771,6 +1771,9 @@ def universal_mcd_api(function_name):
         except Exception as e:
             app.logger.error(f"[bind_coupons] {phone} 领券造D失败: {e}")
             return jsonify({'success': False, 'message': f'领券造D失败: {e}'}), 503
+    if function_name == 'bind_coupons':
+        # 把本次实际使用的 d 回传给调用方（账号系统会落表，后续领券复用同一只 D，避免 706226）
+        g.mcd_d_used = str(params.get('d') or '')
 
     # 打印请求参数（包括自动获得的代理）
     log_params = params.copy()
@@ -1828,6 +1831,10 @@ def _inject_proxy_headers(response):
     """
     if not request.path.startswith('/api/mcd/'):
         return response
+
+    d_used = g.get('mcd_d_used') if hasattr(g, 'get') else getattr(g, 'mcd_d_used', None)
+    if d_used:
+        response.headers['X-Mcd-D-Used'] = str(d_used)
 
     meta = g.get('proxy_meta') if hasattr(g, 'get') else getattr(g, 'proxy_meta', None)
     if not meta:
