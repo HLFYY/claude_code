@@ -1751,6 +1751,8 @@ def universal_mcd_api(function_name):
 
     # 记录本次实际用的代理，供响应头回传（见 _inject_proxy_headers）
     g.proxy_meta = getattr(login_manager, 'last_proxy_meta', None)
+    if pin_proxy_arg and proxy_used:
+        g.proxy_meta = {'proxy': str(proxy_used.get('http') or '').replace('http://', '').replace('https://', '')}
 
     # 领券专用：券号导入的账号凭证里没有数美设备 d（d 为空会直接 706190「账号环境存在异常」）。
     # 领券前用本次实际出口代理去农场现造一只同出口 d，保证「D 值出生 IP = 请求出口 IP」。
