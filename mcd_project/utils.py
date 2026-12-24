@@ -260,6 +260,51 @@ def probe_exit_ip(proxy_url: str, timeout: int = 8) -> str:
     return ''
 
 
+# 出口探测失败负缓存（ip:port -> 到期时间戳）：失败后短时间不再反复等超时
+_PROXY_EXIT_FAIL: Dict[str, float] = {}
+_PROXY_EXIT_FAIL_TTL = 90
+
+
+def ensure_proxy_exit(proxy: str, timeout: int = 4) -> str:
+    """确保 proxy 的真实出口已缓存：没有就经该代理探测一次并回写。
+
+    提取接口不带出口字段的渠道（神龙只回 ip:port）靠这里补齐；
+    已有出口（星宇 real_ip / 站大爷 out_ip / Redis 缓存）直接返回，不探测。
+    失败记短 TTL 负缓存、返回 ''，绝不抛异常/不阻断下单。
+    proxy: 'ip:port' / 'user:pass@ip:port' / 'http://...' / {'http','https'}。
+    返回真实出口 IP（查不到返回 ''）。
+    """
+    ip_port = _as_ip_port(proxy or '')
+    if not ip_port:
+        return ''
+    hit = get_proxy_exit(ip_port)
+    if hit:
+        return hit
+    now = time.time()
+    if _PROXY_EXIT_FAIL.get(ip_port, 0) > now:
+        return ''
+    s = proxy.get('https') or proxy.get('http') if isinstance(proxy, dict) else str(proxy or '')
+    s = (s or '').strip()
+    if '://' in s:
+        proxy_url = s
+    elif '@' in s:
+        cred, host = s.rsplit('@', 1)
+        proxy_url = f'http://{cred}@{host}'
+    else:
+        proxy_url = f'http://{ip_port}'
+    exit_ip = probe_exit_ip(proxy_url, timeout=timeout)
+    if exit_ip and exit_ip != ip_port.split(':')[0]:
+        remember_proxy_exit(ip_port, exit_ip)
+        _PROXY_EXIT_FAIL.pop(ip_port, None)
+        log_info(f'🌐 出口探测补齐 {ip_port} -> {exit_ip}')
+        return exit_ip
+    if len(_PROXY_EXIT_FAIL) > 2000:
+        _PROXY_EXIT_FAIL.clear()
+    _PROXY_EXIT_FAIL[ip_port] = now + _PROXY_EXIT_FAIL_TTL
+    log_info(f'⚠️ 出口探测失败 proxy={ip_port}（{_PROXY_EXIT_FAIL_TTL}s 内不重试）')
+    return ''
+
+
 # ---------- 注册发码出口互斥 + 同城锁（2026-12-21 老板定）----------
 # 一号一出口 IP：注册发码用的出口 IP 不能同时被别的号复用；出口城市必须等于注册任务城市。
 # 互斥走 Redis 集合，gunicorn 多 worker / 多机共享；TTL 兜底，避免异常退出把出口卡死。
@@ -1604,6 +1649,15 @@ def get_short_proxy(
     def _stat_use(req=0, proxy=0):
         stat_incr(source, st_prov, st_city, merchant_id=merchant_id, req=req, proxy=proxy)
 
+    def _ret(px):
+        # 出口 IP 补齐：神龙等提取接口不带出口字段的渠道，首次取用时经代理探测一次并写缓存，
+        # 供 login_manager._set_proxy_meta / X-Proxy-Exit 回传（探测失败不影响返回代理）
+        try:
+            ensure_proxy_exit(px)
+        except Exception:
+            pass
+        return _fmt_proxy(px, as_dict)
+
     def _pool_take(tag='轮巡复用'):
         """从池里轮巡取一个 ip:port；撞到黑名单就【丢弃】继续取，最多看一池长度次。
 
@@ -1646,7 +1700,7 @@ def get_short_proxy(
         if p:
             log_info(f'♻️  轮巡复用 city={area_city} -> {p}')
             _stat_use(req=1)
-            return _fmt_proxy(p, as_dict)
+            return _ret(p)
 
     # 3) 提新入池(NX 锁防多进程惊群)
     lock_key = rk + ':lock'
@@ -1663,7 +1717,7 @@ def get_short_proxy(
             if p:
                 log_info(f'♻️  (他进程已补池)轮巡复用 city={area_city} -> {p}')
                 _stat_use(req=1)
-                return _fmt_proxy(p, as_dict)
+                return _ret(p)
 
     try:
         ips = _extract_for_source(src_cfg, province, city, count)
@@ -1711,10 +1765,10 @@ def get_short_proxy(
                 pipe.execute()
                 p = _pool_take()
                 log_info(f'🆕 提取 {len(ips)} 个入池 city={area_city} (TTL={ttl}s)，取用 {p or ips[0]}')
-                return _fmt_proxy(p or ips[0], as_dict)
+                return _ret(p or ips[0])
             except Exception as e:
                 log_info(f'⚠️  写 Redis 池失败(不影响返回) city={area_city}: {e}')
-        return _fmt_proxy(ips[0], as_dict)
+        return _ret(ips[0])
     finally:
         if got_lock and r is not None:
             try:
