@@ -253,6 +253,25 @@ def set_active_tid(tid):
 
 # ========== 工具函数 ==========
 
+def normalize_proxies(proxies):
+    """把代理参数标准化成 requests 认识的 dict（2026-12-24 兼容修）。
+
+    假启动/注册链路会把「钉住的那条代理」以 ['http://ip:port'] 传进来，而 requests
+    内部 select_proxy 会调 proxies.get(scheme) —— list 直接 AttributeError，被
+    make_request 兜底成「请求异常: 'list' object has no attribute 'get'」，38 个动作全灭。
+    兼容口径：dict 原样（老调用零影响）、None 原样、str / list / tuple 取第一条转成
+    {'http': p, 'https': p}；空值返回 None。
+    """
+    if proxies is None or isinstance(proxies, dict):
+        return proxies
+    if isinstance(proxies, str):
+        proxies = [proxies]
+    if isinstance(proxies, (list, tuple)):
+        p = str(proxies[0]).strip() if proxies else ''
+        return {'http': p, 'https': p} if p else None
+    return proxies
+
+
 def make_request(method, url, headers, params=None, data=None, proxies=None, timeout=None,
                  keep_data=False):
     """
@@ -276,6 +295,7 @@ def make_request(method, url, headers, params=None, data=None, proxies=None, tim
     """
     if timeout is None:
         timeout = PROXY_REQUEST_TIMEOUT
+    proxies = normalize_proxies(proxies)
 
     try:
         if method.upper() == 'GET':
