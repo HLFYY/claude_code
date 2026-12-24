@@ -26,6 +26,7 @@ d 的拼法与 dpool_worker / local_device_gen 一致：数美原生 deviceId �
 3. 失败重试 retries 次（用户定 3 次），全失败抛 RuntimeError → 该号注册失败。
 """
 import os
+import time
 
 import requests
 
