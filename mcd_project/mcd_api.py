@@ -2748,15 +2748,45 @@ def _menu_breakfast_benefit(token, sid, store_code, daypart_code, proxies=None):
     return out
 
 
-def get_member_status(token, sid, city_code='', store_code='', daypart_code='', proxies=None):
+_CITY_CODE_CACHE = None
+
+
+def _city_code_by_name(city_name):
+    """城市名 → cityCode（city_codes.json，键带「市」；兼容带/不带「市」）。查不到返回 ''。"""
+    global _CITY_CODE_CACHE
+    name = str(city_name or '').strip()
+    if not name:
+        return ''
+    if _CITY_CODE_CACHE is None:
+        _CITY_CODE_CACHE = {}
+        try:
+            import os
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'city_codes.json')
+            with open(path, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+            for k, v in (raw or {}).items():
+                code = str((v or {}).get('code') or '').strip()
+                if code:
+                    _CITY_CODE_CACHE[k] = code
+                    _CITY_CODE_CACHE.setdefault(k.rstrip('市'), code)
+        except Exception:
+            pass
+    return _CITY_CODE_CACHE.get(name) or _CITY_CODE_CACHE.get(name.rstrip('市')) or ''
+
+
+def get_member_status(token, sid, city_code='', city_name='', store_code='', daypart_code='', proxies=None):
     """会员状态查询（2026-12-24）：麦金卡 + 早餐卡 + 早餐权益 三接口合一。
 
     1) 麦金卡：/bff/myrewards/benefit/introduce/detail/106?cityCode=
          取 mygoldFlag / userInfo.tagName / popLayerDesc / descList / membershipInValidTime
+         （cityCode 必填，缺了会报 765003 权益广告位未配置；失败时回落 portal/info 的
+          membershipCode/paidMembershipFlag/membershipInValidTime）
     2) 早餐卡：/bff/promotion/coupons/rightCard/detail/v3?membershipCode=116
          取 data.title / data.period（period 非空且非 '--' = 有卡；末段日期为到期日）
     3) 早餐权益（需 store_code）：/bff/store/stores/{store_code} 取当前时段 daypartFlag →
          /bff/promotion/coupons/menu/available 找「早餐6折起」券与 currentDayAvailableCount
+
+    city_name：城市中文名（如「广州」），没传 city_code 时按 city_codes.json 自动换算。
 
     返回 data（平台口径字段在前，明细在后）：
       card_type: mcjin / breakfast / both / none
@@ -2768,8 +2798,9 @@ def get_member_status(token, sid, city_code='', store_code='', daypart_code='', 
       errors: [接口失败说明]
     """
     errors = []
+    cc = str(city_code or '').strip() or _city_code_by_name(city_name)
     mcjin = {'has_card': False, 'tag_name': '', 'expire_at': '', 'expire_desc': ''}
-    ok1, data1, msg1 = get_benefit_introduce_detail(token, sid, '106', city_code=city_code, proxies=proxies)
+    ok1, data1, msg1 = get_benefit_introduce_detail(token, sid, '106', city_code=cc, proxies=proxies)
     if ok1 and isinstance(data1, dict):
         ui = data1.get('userInfo') or {}
         tag = str(ui.get('tagName') or '').strip()
@@ -2791,7 +2822,22 @@ def get_member_status(token, sid, city_code='', store_code='', daypart_code='', 
             'expire_desc': str(ui.get('popLayerDesc') or desc0 or '').strip() if has1 else '',
         })
     else:
-        errors.append('麦金卡查询失败: ' + str(msg1)[:100])
+        # 回落 portal/info（不需要 cityCode）：membershipCode=106 / paidMembershipFlag=1 / membershipInValidTime
+        okp, datap, msgp = get_member_portal_info(token, sid, scene=1, proxies=proxies)
+        if okp and isinstance(datap, dict):
+            code = str(datap.get('membershipCode') or '').strip()
+            paid = str(datap.get('paidMembershipFlag') or '').strip().lower() in ('1', 'true')
+            in_valid = str(datap.get('membershipInValidTime') or '').strip()
+            has1 = (code == '106' or paid) and (bool(in_valid) or paid)
+            mcjin.update({
+                'has_card': has1,
+                'tag_name': str(datap.get('identityName') or '').strip(),
+                'expire_at': _expire_iso_from_text(in_valid) if has1 else '',
+                'expire_desc': in_valid if has1 else '',
+            })
+            ok1 = True
+        else:
+            errors.append('麦金卡查询失败: ' + str(msg1)[:80] + ' / portal: ' + str(msgp)[:60])
 
     breakfast = {'has_card': False, 'title': '', 'period': '', 'expire_at': ''}
     ok2, data2, msg2 = get_rightcard_detail(token, sid, membership_code='116', proxies=proxies)
