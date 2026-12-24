@@ -1668,6 +1668,8 @@ def universal_mcd_api(function_name):
     proxy_source = params.pop('proxy_source', None) or PROXY_SOURCE_DEFAULT
     # 调用方要求换新短效代理（如清车失败后重试）：不落业务函数，只影响本次取代理
     force_new_proxy = bool(params.pop('force_new_proxy', False))
+    # pin_proxy：客户端指定的出口代理（420 滑块重提必须同出口）；对所有支持 proxies 的函数生效
+    pin_proxy_arg = str(params.pop('pin_proxy', '') or '').strip()
 
     if not phone:
         return jsonify({'success': False, 'message': '缺少登录信息: 需要 phone 或 (token+sid)'}), 400
@@ -1720,12 +1722,12 @@ def universal_mcd_api(function_name):
         proxy_used = params['proxies']
     # pin_proxy（2026-11-16）：客户端指定的代理（提单过滑块重提必须与第一次同出口 IP，
     # 否则 punishId 校验失效再次 420）。优先于自动代理。
-    elif 'pin_proxy' in sig.parameters and str(params.get('pin_proxy') or '').strip():
-        pp = str(params['pin_proxy']).strip()
-        if not pp.startswith('http'):
-            pp = 'http://' + pp
+    elif pin_proxy_arg and 'proxies' in sig.parameters:
+        pp = pin_proxy_arg if pin_proxy_arg.startswith('http') else 'http://' + pin_proxy_arg
         params['proxies'] = {'http': pp, 'https': pp}
         proxy_used = params['proxies']
+        if 'pin_proxy' in sig.parameters:
+            params['pin_proxy'] = pin_proxy_arg
     elif USE_PROXY and phone and 'proxies' not in params and 'proxies' in sig.parameters:
         # 统一入口：已绑定→静态；未绑定+已登录→绑定静态(无可用代理会抛错)；未绑定+未登录→短效复用
         try:
@@ -1750,6 +1752,24 @@ def universal_mcd_api(function_name):
     # 记录本次实际用的代理，供响应头回传（见 _inject_proxy_headers）
     g.proxy_meta = getattr(login_manager, 'last_proxy_meta', None)
 
+    # 领券专用：券号导入的账号凭证里没有数美设备 d（d 为空会直接 706190「账号环境存在异常」）。
+    # 领券前用本次实际出口代理去农场现造一只同出口 d，保证「D 值出生 IP = 请求出口 IP」。
+    if function_name == 'bind_coupons' and not str(params.get('d') or '').strip():
+        proxy_addr = ''
+        if isinstance(proxy_used, dict):
+            proxy_addr = str(proxy_used.get('http') or proxy_used.get('https') or '')
+        if not proxy_addr:
+            return jsonify({'success': False, 'message': '领券造D失败：本次请求没有可用出口代理'}), 503
+        try:
+            from d_farm import fetch_d as _fetch_d
+            dev = _fetch_d(proxy_addr, retries=2, timeout=15)
+            params['d'] = str(dev.get('d') or '')
+            mcd_api.set_active_d(params['d'])
+            app.logger.info(f"[bind_coupons] {phone} 凭证无d，已用本次出口代理现造D len={len(params['d'])}")
+        except Exception as e:
+            app.logger.error(f"[bind_coupons] {phone} 领券造D失败: {e}")
+            return jsonify({'success': False, 'message': f'领券造D失败: {e}'}), 503
+
     # 打印请求参数（包括自动获得的代理）
     log_params = params.copy()
     # 隐藏敏感信息
@@ -1759,6 +1779,8 @@ def universal_mcd_api(function_name):
         log_params['sid'] = f"{log_params['sid'][:10]}..." if log_params['sid'] else None
     if 'refresh_token' in log_params:
         log_params['refresh_token'] = '***'
+    if 'd' in log_params and log_params['d']:
+        log_params['d'] = str(log_params['d'])[:8] + '...'
 
     app.logger.info(f"[{function_name}] 账号({'有代理' if proxy_used else '无代理'}):{phone}, 请求参数: {log_params}")
 
