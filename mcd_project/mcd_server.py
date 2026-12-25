@@ -1768,13 +1768,16 @@ def universal_mcd_api(function_name):
             params['d'] = str(dev.get('d') or '')
             mcd_api.set_active_d(params['d'])
             # 新造的 D 先老化几秒再用，避免刚出生的设备立刻领券被判环境异常(706190)
+            # 默认老化 60~90 秒（与注册造设备节奏一致），可用 MCD_D_AGE_SECONDS 显式覆盖
+            import random as _random
             try:
-                d_age = float(os.getenv("MCD_D_AGE_SECONDS", "30"))
+                _env_age = os.getenv("MCD_D_AGE_SECONDS")
+                d_age = float(_env_age) if _env_age else _random.uniform(60, 90)
             except Exception:
-                d_age = 30.0
+                d_age = _random.uniform(60, 90)
             if d_age > 0:
                 time.sleep(d_age)
-            app.logger.info(f"[bind_coupons] {phone} 凭证无d，已用本次出口代理现造D len={len(params['d'])}")
+            app.logger.info(f"[bind_coupons] {phone} 凭证无d，已用本次出口代理现造D len={len(params['d'])} 老化{d_age:.1f}s")
         except Exception as e:
             app.logger.error(f"[bind_coupons] {phone} 领券造D失败: {e}")
             return jsonify({'success': False, 'message': f'领券造D失败: {e}'}), 503
