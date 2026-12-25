@@ -372,6 +372,8 @@ PROXY_SOURCE_DEFAULT = 'zdtps'       # 默认代理源(站大爷); 可传 proxy_
 # 业务 Redis key 模板(按商户隔离)。{merchant_id} 由调用方 format。
 CREDENTIALS_KEY_TMPL = 'mkt:prod:{merchant_id}:credentials'  # 登录凭证 Hash(field=手机号)
 PROXY_CONFIG_KEY_TMPL = 'mkt:prod:{merchant_id}:proxy'       # 代理源配置 Hash(field=源名, value=该源配置JSON)
+# 账号固定代理 Hash(field=凭据 field(手机号/acc_编号), value=固定代理 URL)；空/无字段=默认短效代理
+FIXED_PROXY_KEY_TMPL = 'mkt:prod:{merchant_id}:account:fixed_proxy'
 
 # 代理源默认配置：value 形式统一为 {type, ...该源提取/鉴权字段}。
 #   首次由 utils.seed_proxy_sources() 写入 Redis(PROXY_CONFIG_KEY_TMPL)；Redis 缺字段时也用作兜底。

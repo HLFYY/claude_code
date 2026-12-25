@@ -570,6 +570,7 @@ def login_send_code():
             _candidates = 0
             _city_mismatch = 0
             _exit_used = 0
+            _fixed_proxy = bool(_lm._fixed_proxy_url())
             for _i in range(1, 8):
                 _pxy = _lm.get_login_proxy(is_send_code=True, force_new=(_i > 1 or _retry_n > 0))
                 _u = (_pxy or {}).get('http') or (_pxy or {}).get('https') or ''
@@ -582,13 +583,14 @@ def login_send_code():
                 if not _u.startswith('http'):
                     _u = 'http://' + _u
                 _candidates += 1
-                if _avoid and _u == _avoid:
+                if not _fixed_proxy and _avoid and _u == _avoid:
                     _last = '取到刚失败的同一个出口'
                     app.logger.info(f"[send_code] {phone} 取到刚失败的同一个出口 {_u}，换下一个")
                     continue
                 # 2026-12-21：一号一出口 IP + 同城锁。出口被占用或城市不符就换代理，不占 D 配额。
+                # 固定代理跳过这些校验：固定 IP 不换，城市不符也照用。
                 _exit = utils.get_proxy_exit(_u.split('//')[-1]) or utils.probe_exit_ip(_u)
-                if _exit:
+                if _exit and not _fixed_proxy:
                     utils.remember_proxy_exit(_u.split('//')[-1], _exit)
                     if not utils.exit_city_ok(_exit, city, province):
                         _city_mismatch += 1
@@ -775,13 +777,18 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
                 pass
         # 2026-12-22：「D与账号一致」换号复用时不能沿用上一个号那条代理和 D，
         # 每个号都必须现取新出口、现造新 D；707053 重试也同理。
+        _fixed_proxy = lm._fixed_proxy_url()
         _need_new_d = bool(same_ip or retry_n > 0)
         _pin = (st_open.get('proxy_url') or '').strip()
-        if _need_new_d or (avoid_proxy and _pin == avoid_proxy):
+        if _fixed_proxy:
+            _pin = _fixed_proxy
+        elif _need_new_d or (avoid_proxy and _pin == avoid_proxy):
             _pin = ''
             lm.proxy_url = ''
         proxies = {}
-        if not _need_new_d:
+        if _fixed_proxy:
+            proxies = {'http': _fixed_proxy, 'https': _fixed_proxy}
+        elif not _need_new_d:
             if _pin:
                 proxies = {'http': _pin, 'https': _pin}
             else:
@@ -808,11 +815,11 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
                 if not _pin:
                     _last = '取不到代理'
                     continue
-                if avoid_proxy and _pin == avoid_proxy:
+                if not _fixed_proxy and avoid_proxy and _pin == avoid_proxy:
                     app.logger.info(f'[wx_prepare] {phone} 复用发码取到刚失败的同一个出口 {_pin}，换下一个')
                     continue
                 _exit = utils.get_proxy_exit(_pin.split('//')[-1]) or utils.probe_exit_ip(_pin)
-                if _exit:
+                if _exit and not _fixed_proxy:
                     utils.remember_proxy_exit(_pin.split('//')[-1], _exit)
                     if not utils.exit_city_ok(_exit, city, province):
                         app.logger.info(f'[wx_prepare] {phone} 复用发码出口 {_exit} 城市不符，换下一个')
@@ -949,6 +956,7 @@ def login_wx_prepare():
             _candidates = 0
             _city_mismatch = 0
             _exit_used = 0
+            _fixed_proxy = bool(lm._fixed_proxy_url())
             for _i in range(1, 8):
                 try:
                     _pxy = lm.get_login_proxy(is_send_code=True, force_new=(_i > 1 or _retry_n > 0))
@@ -961,13 +969,13 @@ def login_wx_prepare():
                     if not _u.startswith('http'):
                         _u = 'http://' + _u
                     _candidates += 1
-                    if _avoid and _u == _avoid:
+                    if not _fixed_proxy and _avoid and _u == _avoid:
                         _last = '取到刚失败的同一个出口'
                         app.logger.info(f'[wx_prepare] {phone} 取到刚失败的同一个出口 {_u}，换下一个')
                         continue
                     # 2026-12-21：一号一出口 IP + 同城锁。出口被占用或城市不符就换代理。
                     _exit = utils.get_proxy_exit(_u.split('//')[-1]) or utils.probe_exit_ip(_u)
-                    if _exit:
+                    if _exit and not _fixed_proxy:
                         utils.remember_proxy_exit(_u.split('//')[-1], _exit)
                         if not utils.exit_city_ok(_exit, city, province):
                             _city_mismatch += 1
@@ -1704,9 +1712,15 @@ def universal_mcd_api(function_name):
             params['refresh_token'] = login_manager.refresh_token
     # 5. 自动获取代理（如果有 phone 参数且函数支持 proxies）
     proxy_used = None
+    # 2026-12-25：账号固定代理优先级最高，pin_proxy / 自动短效都让位
+    _fixed_url = getattr(login_manager, '_fixed_proxy_url', lambda: '')()
+    if _fixed_url and 'proxies' in sig.parameters:
+        params['proxies'] = {'http': _fixed_url, 'https': _fixed_url}
+        login_manager._set_proxy_meta(params['proxies'], getattr(login_manager, 'city', '') or '')
+        proxy_used = params['proxies']
     # pin_proxy（2026-11-16）：客户端指定的代理（提单过滑块重提必须与第一次同出口 IP，
     # 否则 punishId 校验失效再次 420）。优先于自动代理。
-    if 'pin_proxy' in sig.parameters and str(params.get('pin_proxy') or '').strip():
+    elif 'pin_proxy' in sig.parameters and str(params.get('pin_proxy') or '').strip():
         pp = str(params['pin_proxy']).strip()
         if not pp.startswith('http'):
             pp = 'http://' + pp
@@ -1755,9 +1769,12 @@ def universal_mcd_api(function_name):
         # 代理/网络层失败 → 把【这一个】ip:port 拉黑，下次轮巡不再用它（mcd_api 里把异常吞成了
         # 字符串，不在这里记账的话，坏端口会在池 TTL 内被反复复用，每个请求白等 15s 超时）
         if not success and proxy_used and utils.is_proxy_error(message):
-            utils.mark_proxy_bad((g.get('proxy_meta') or {}).get('proxy'),
-                                 source=proxy_source, merchant_id=merchant_id,
-                                 reason=str(message))
+            # 固定代理失效也不拉黑换代理（由人工处理）
+            _is_fixed = bool(getattr(login_manager, '_fixed_proxy_url', lambda: '')())
+            if not _is_fixed:
+                utils.mark_proxy_bad((g.get('proxy_meta') or {}).get('proxy'),
+                                     source=proxy_source, merchant_id=merchant_id,
+                                     reason=str(message))
         if not success and function_name == 'submit_order':
             _log_submit_order_raw(phone, data, message)
         return jsonify({'success': success, 'data': data, 'message': message})

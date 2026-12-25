@@ -213,6 +213,10 @@ class LoginManager:
             self.redis_client = make_redis()  # 带超时/重试/keepalive
             # 凭证按商户隔离: mkt:prod:<商户ID>:credentials(原 'mcd:credentials')
             self.redis_key = config.CREDENTIALS_KEY_TMPL.format(merchant_id=self.merchant_id)
+            # 账号固定代理 Hash（平台 mcd_accounts.fixed_proxy 同步过来；空=默认短效）
+            self.fixed_proxy_key = getattr(config, 'FIXED_PROXY_KEY_TMPL',
+                                           'mkt:prod:{merchant_id}:account:fixed_proxy').format(
+                                               merchant_id=self.merchant_id)
 
         # 当前账号凭证
         self.token: Optional[str] = None
@@ -345,6 +349,37 @@ class LoginManager:
         except Exception as e:
             log_info(f'⚠️  写麦金卡状态失败 {self.phone}: {e}')
 
+    def _fixed_proxy_url(self) -> str:
+        """账号固定代理 URL（平台 mcd_accounts.fixed_proxy 同步到共享 Redis hash）。
+        空串 = 未设置 → 走默认短效代理。每次调用直接 HGET，平台修改立即生效。
+        """
+        if not getattr(self, 'use_redis', False):
+            return ''
+        key = getattr(self, 'fixed_proxy_key', '')
+        if not key:
+            return ''
+        try:
+            raw = self.redis_client.hget(key, self.phone)
+        except Exception:
+            return ''
+        if isinstance(raw, bytes):
+            raw = raw.decode('utf-8', 'ignore')
+        url = (raw or '').strip()
+        if not url:
+            return ''
+        if not url.startswith(('http://', 'https://')):
+            url = 'http://' + url
+        return url
+
+    def _fixed_proxy_dict(self) -> Optional[Dict[str, str]]:
+        """固定代理的 requests proxies 字典；未设置返回 None。"""
+        url = self._fixed_proxy_url()
+        if not url:
+            return None
+        d = {'http': url, 'https': url}
+        self._set_proxy_meta(d, self.city)
+        return d
+
     def get_login_proxy(self, is_send_code: bool = False,
                         force_new: bool = False,
                         probe: bool = True) -> Optional[Dict[str, str]]:
@@ -363,6 +398,11 @@ class LoginManager:
           （拉配置）完全相同 —— 探活纯属把同一个请求发两遍，每号白等 1~7 秒。
           保活场景改成「直接用这个代理发真实请求，失败再换」即可（见 keepalive.py）。
         """
+        # 账号固定代理（2026-12-25）：最高优先级，所有请求统一走它；
+        # 不探活、不因 force_new/is_send_code/失败而换代理、不回落短效。
+        _fixed = self._fixed_proxy_dict()
+        if _fixed:
+            return _fixed
         attempts = (getattr(config, 'PROXY_PROBE_MAX', 3)
                     if (getattr(config, 'PROXY_PROBE_ENABLED', True) and probe) else 1)
         last = None
@@ -443,6 +483,10 @@ class LoginManager:
         if not USE_PROXY:
             self.last_proxy_meta = None
             return None
+        # 固定代理优先（即使直接调到这里也不走短效/静态绑定）
+        _fixed = self._fixed_proxy_dict()
+        if _fixed:
+            return _fixed
 
         # 全程短效模式：不绑静态，所有请求走短效代理
         #   send_code(is_send_code=True) 每次换新；其他接口用指定城市(self.city) 复用(短效池轮巡)
@@ -562,6 +606,7 @@ class LoginManager:
         retry_count = 0
 
         while retry_count < max_retries:
+            _fixed_url = self._fixed_proxy_url()
             try:
                 # 获取当前代理
                 proxies = self._get_proxy_dict()
@@ -579,15 +624,19 @@ class LoginManager:
                     raise ValueError(f"不支持的 HTTP 方法: {method}")
 
                 # 请求成功：仅"已绑定静态代理"时走失败处理器统计(短效代理不纳入观察期/换绑)
-                binding = self.binding_manager.get_binding(self.phone)
-                if binding:
-                    current_proxy_id = binding['temp_proxy_id'] if binding.get('in_observation') else binding['proxy_id']
-                    self.failure_handler.handle_request_success(self.phone, current_proxy_id)
+                if not _fixed_url:
+                    binding = self.binding_manager.get_binding(self.phone)
+                    if binding:
+                        current_proxy_id = binding['temp_proxy_id'] if binding.get('in_observation') else binding['proxy_id']
+                        self.failure_handler.handle_request_success(self.phone, current_proxy_id)
 
                 return response
 
             except (ConnectionError, Timeout, RequestException) as e:
                 last_error = e
+                if _fixed_url:
+                    # 固定代理失效也不换、不回落短效/直连，直接失败由上层处理
+                    raise NetworkError(f"固定代理连接失败: {str(e)}")
                 binding = self.binding_manager.get_binding(self.phone)
                 if binding:
                     # 已绑定静态代理：走失败处理器(观察期/换绑)
