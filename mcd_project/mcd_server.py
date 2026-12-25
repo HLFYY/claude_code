@@ -122,7 +122,52 @@ def get_login_manager(phone, city=None, province=None, merchant_id=None, proxy_s
             failure_handler=get_failure_handler()
         )
         login_manager_cache[cache_key] = manager
-    return login_manager_cache[cache_key]
+    manager = login_manager_cache[cache_key]
+    # 请求级固定代理覆盖不跨请求残留；需要固定的调用方取到 manager 后再 set
+    manager.fixed_proxy_override = ''
+    return manager
+
+
+def _request_fixed_proxy(data):
+    """注册任务传入的固定代理（一条号绑定一条长效 IP）；无则返回空串。"""
+    raw = str((data or {}).get('fixed_proxy') or '').strip()
+    if not raw:
+        return ''
+    if not raw.startswith(('http://', 'https://')):
+        raw = 'http://' + raw
+    return raw
+
+
+def _get_login_manager_with_fixed(phone, city=None, province=None, merchant_id=None,
+                                  proxy_source=None, data=None):
+    """取 LoginManager 并注入请求级固定代理。老调用不传 fixed_proxy 时行为不变。"""
+    manager = get_login_manager(phone, city, province, merchant_id, proxy_source)
+    fixed = _request_fixed_proxy(data)
+    if fixed:
+        manager.fixed_proxy_override = fixed
+    return manager, fixed
+
+
+def _fixed_proxy_geo(fixed_url, fallback_province='', fallback_city=''):
+    """经固定代理探测真实出口并解析归属省市；探测失败也不阻断，返回空让调用方兜底。"""
+    if not fixed_url:
+        return '', fallback_province or '', fallback_city or ''
+    exit_ip = ''
+    try:
+        exit_ip = utils.probe_exit_ip(fixed_url, timeout=5)
+    except Exception:
+        exit_ip = ''
+    if not exit_ip:
+        return '', fallback_province or '', fallback_city or ''
+    try:
+        utils.remember_proxy_exit(fixed_url.split('//')[-1], exit_ip)
+        prov = utils.get_proxy_exit_province(exit_ip, resolve=True) or ''
+        city = utils.get_proxy_exit_city(exit_ip, resolve=True) or ''
+        if prov in getattr(utils, '_MUNICIPALITIES', set()):
+            city = prov
+        return exit_ip, prov or fallback_province or '', city or fallback_city or ''
+    except Exception:
+        return exit_ip, fallback_province or '', fallback_city or ''
 
 
 def _biz_params(src):
@@ -498,6 +543,14 @@ def login_send_code():
         custom_d = pool_d
     city = data.get('city')  # 新增：获取城市参数
     province, merchant_id, proxy_source = _biz_params(data)  # 省份/商户ID/代理源
+    # 注册任务长效代理模式：显式固定代理优先级最高，省市忽略，按代理出口自动识别
+    fixed_url = _request_fixed_proxy(data)
+    fixed_exit = ''
+    if fixed_url:
+        fixed_exit, fixed_prov, fixed_city = _fixed_proxy_geo(fixed_url, province, city)
+        province = fixed_prov or province
+        city = fixed_city or city
+        app.logger.info(f"[send_code] {phone} 使用注册固定代理，自动属地 {province or '?'}/{city or '?'} exit={fixed_exit or '?'}")
 
     app.logger.info(f"[send_code] 请求参数: phone={phone}, use_new_device={use_new_device}, "
                     f"city={city}, province={province}, merchant_id={merchant_id}, proxy_source={proxy_source}")
@@ -524,13 +577,15 @@ def login_send_code():
     eff_province, eff_city = province, city
     pinned_proxy = ''
     if custom_d:
+        if fixed_url:
+            return jsonify({'success': False, 'message': '固定代理模式要求 D 与账号同 IP，不能使用指定 D 值'}), 400
         # 指定 D 值：直接用用户给的 d，token 现生成。轻校验长度，避免格式明显不对的 d 白白浪费一次发码。
         if len(custom_d) < 60:
             return jsonify({'success': False,
                             'message': '指定的 D 值格式不对（长度 %d < 60，应为一串 B 开头的设备指纹）' % len(custom_d)}), 400
         try:
             from mcd_api import set_active_d, generate_token
-            _lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+            _lm, _ = _get_login_manager_with_fixed(phone, city, province, merchant_id, proxy_source, data=data)
             eff_province, eff_city = _lm.apply_location(province, city)
             _lm.d = custom_d
             _lm.token = generate_token()
@@ -552,7 +607,7 @@ def login_send_code():
         try:
             from mcd_api import set_active_d, generate_token
             from d_farm import fetch_d as _fetch_d
-            _lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+            _lm, _ = _get_login_manager_with_fixed(phone, city, province, merchant_id, proxy_source, data=data)
             # 「D与账号一致」：取代理时时长参数自动提升至 10 分钟（不改用户保存的配置）
             if bool(data.get('d_account_same')):
                 _lm.same_ip_min_sess = 10
@@ -628,7 +683,7 @@ def login_send_code():
                 pass
             _lm._persist_device(_lm.d, _lm.device_id)
             # 钉住的代理 + 真实出口 IP 都落进凭证：注册成功后的假启动 / 明细里的「出口 IP」都靠它
-            _exit = utils.get_proxy_exit(_dev['proxy'].split('//')[-1]) or ''
+            _exit = fixed_exit or utils.get_proxy_exit(_dev['proxy'].split('//')[-1]) or ''
             try:
                 _lm._update_credential({'proxy_url': _dev['proxy'], 'exit_ip': _exit})
             except Exception:
@@ -644,7 +699,7 @@ def login_send_code():
         # 并把该代理钉给 worker（发码必须同 IP，否则 IP 对齐白做）
         try:
             from local_device_gen import register_local
-            _lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+            _lm, _ = _get_login_manager_with_fixed(phone, city, province, merchant_id, proxy_source, data=data)
             eff_province, eff_city = _lm.apply_location(province, city)
             _pxy = _lm.get_login_proxy(is_send_code=True)
             _dev = register_local(use_proxy=False, proxies=_pxy, timeout=25)
@@ -669,7 +724,7 @@ def login_send_code():
             return jsonify({'success': False, 'message': f'现场造设备异常: {e}'}), 502
     else:
         try:
-            _lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+            _lm, _ = _get_login_manager_with_fixed(phone, city, province, merchant_id, proxy_source, data=data)
             # 定本次生效省/市(没传取凭证已绑定;账号未绑定则绑定写入)
             eff_province, eff_city = _lm.apply_location(province, city)
             _d = _lm.ensure_device(force_new=use_new_device)
@@ -685,7 +740,11 @@ def login_send_code():
                   pinned_proxy=pinned_proxy)
     app.logger.info(f"[send_code] {phone} 已(重新)入队验证码登录 (prev status={status})")
     # proxy 回给脚本：重试时脚本把它当 avoid_proxy 传回来，就不会又落到同一个出口
-    return jsonify({'success': True, 'data': {'status': 'queued', 'proxy': pinned_proxy},
+    _resp_data = {'status': 'queued', 'proxy': pinned_proxy}
+    if fixed_url:
+        _resp_data.update({'fixed_proxy': True, 'exit_ip': fixed_exit or '',
+                           'province': eff_province or '', 'city': eff_city or ''})
+    return jsonify({'success': True, 'data': _resp_data,
                     'message': '已入队，请轮询 /api/login/captcha_status'})
 
 
@@ -706,7 +765,7 @@ def login_verify():
         app.logger.error(f"[login_verify] ❌ 参数错误: {error_msg}, 收到的数据: {data}")
         return jsonify({'success': False, 'message': error_msg}), 400
 
-    login_manager = get_login_manager(phone, city, province, merchant_id, proxy_source)
+    login_manager, _ = _get_login_manager_with_fixed(phone, city, province, merchant_id, proxy_source, data=data)
     login_manager.load_credentials()
     login_manager.apply_location(province, city)  # 定生效省/市 + 未绑定则绑定
     login_manager.ensure_device()  # 确保有设备指纹 d(没有则从设备池补领),否则登录会被判设备异常
@@ -737,7 +796,8 @@ def login_verify():
         return jsonify({'success': False, 'message': message}), 400
 
 def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
-                      retry_n=0, avoid_proxy='', same_ip=False):
+                      retry_n=0, avoid_proxy='', same_ip=False,
+                      fixed_proxy='', fixed_exit=''):
     """复用同一个授权身份 给另一个手机号发码（2026-12-06）。
 
     背景：一次取码花 0.3 积分，换来的 openid 是「这个授权」的身份，与手机号无关。
@@ -764,8 +824,10 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
                                    % (used, WX_OPENID_REUSE_MAX)}), 400
     try:
         from mcd_api import set_active_d
-        lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
-        if same_ip:
+        lm, _ = _get_login_manager_with_fixed(
+            phone, city, province, merchant_id, proxy_source,
+            data={'fixed_proxy': fixed_proxy})
+        if same_ip or fixed_proxy:
             lm.same_ip_min_sess = 10
         lm.load_credentials()
         lm.apply_location(province, city)
@@ -778,7 +840,7 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
         # 2026-12-22：「D与账号一致」换号复用时不能沿用上一个号那条代理和 D，
         # 每个号都必须现取新出口、现造新 D；707053 重试也同理。
         _fixed_proxy = lm._fixed_proxy_url()
-        _need_new_d = bool(same_ip or retry_n > 0)
+        _need_new_d = bool(same_ip or retry_n > 0 or fixed_proxy)
         _pin = (st_open.get('proxy_url') or '').strip()
         if _fixed_proxy:
             _pin = _fixed_proxy
@@ -856,11 +918,13 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
                 pass
             return jsonify({'success': False, 'message': '发码失败: ' + str(msg)[:150],
                             'data': {'openid_full': openid, 'proxy': _pin}}), 400
+        _exit_ip = fixed_exit or utils.get_proxy_exit((_pin or '').split('//')[-1]) or ''
         st_key = CREDENTIALS_KEY_TMPL.format(merchant_id=merchant_id) + ':wxbind:' + phone
         _cap_redis.hset(st_key, mapping={
             'openid': openid, 'token': token, 'd': d,
             'device_id': _device_id,
             'proxy_url': _pin,
+            'exit_ip': _exit_ip,
             'province': province or '', 'city': city or ''})
         _cap_redis.expire(st_key, 900)
         # 把本次新代理/新 D 回写授权身份，避免下一个号复用旧 combos。
@@ -875,7 +939,8 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
         app.logger.info(f'[wx_prepare] {phone} 复用 openid used={used + 1} OK d={"有" if d else "无"}')
         return jsonify({'success': True, 'data': {
             'openid': openid[:24] + '…', 'openid_full': openid,
-            'd': 'yes' if d else 'no', 'reused': True, 'proxy_url': _pin, 'proxy': _pin},
+            'd': 'yes' if d else 'no', 'reused': True, 'proxy_url': _pin, 'proxy': _pin,
+            'exit_ip': _exit_ip, 'province': province or '', 'city': city or ''},
             'message': '复用授权身份，验证码已发送'})
     except Exception as e:
         app.logger.error(f'[wx_prepare] {phone} 复用异常: {e}')
@@ -905,6 +970,13 @@ def login_wx_prepare():
         custom_d = _pool_d
     city = data.get('city')
     province, merchant_id, proxy_source = _biz_params(data)
+    fixed_url = _request_fixed_proxy(data)
+    fixed_exit = ''
+    if fixed_url:
+        fixed_exit, fixed_prov, fixed_city = _fixed_proxy_geo(fixed_url, province, city)
+        province = fixed_prov or province
+        city = fixed_city or city
+        app.logger.info(f'[wx_prepare] {phone} 使用注册固定代理，自动属地 {province or "?"}/{city or "?"} exit={fixed_exit or "?"}')
 
     reuse_openid = str(data.get('openid') or '').strip()
     app.logger.info(f'[wx_prepare] phone={phone} with_d={with_d} reuse={"yes" if reuse_openid else "no"} city={city} province={province} merchant={merchant_id}')
@@ -913,14 +985,15 @@ def login_wx_prepare():
         return _wx_prepare_reuse(phone, reuse_openid, city, province, merchant_id, proxy_source,
                                  retry_n=int(data.get('retry') or 0),
                                  avoid_proxy=str(data.get('avoid_proxy') or '').strip(),
-                                 same_ip=bool(data.get('d_account_same')))
+                                 same_ip=bool(data.get('d_account_same')),
+                                 fixed_proxy=fixed_url, fixed_exit=fixed_exit)
     if not phone or not wx_code:
         return jsonify({'success': False, 'message': '缺少 phone 或 wx_code'}), 400
     try:
         from mcd_api import generate_token, set_active_d
-        lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+        lm, _ = _get_login_manager_with_fixed(phone, city, province, merchant_id, proxy_source, data=data)
         # 「D与账号一致」：取代理时时长参数自动提升至 10 分钟（不改用户保存的配置）
-        if bool(data.get('d_account_same')):
+        if bool(data.get('d_account_same')) or fixed_url:
             lm.same_ip_min_sess = 10
         lm.load_credentials()
         lm.apply_location(province, city)
@@ -1020,6 +1093,9 @@ def login_wx_prepare():
             return jsonify({'success': False, 'message': '无法生成 deviceInfoId'}), 500
 
         # 有钉住的代理就用它（造 d 的那条），没有才按省市自取
+        if not pinned_proxy and fixed_url:
+            pinned_proxy = fixed_url
+            lm.proxy_url = fixed_url
         if pinned_proxy:
             proxies = {'http': pinned_proxy, 'https': pinned_proxy}
         else:
@@ -1072,10 +1148,11 @@ def login_wx_prepare():
             return jsonify({'success': False,
                             'message': '发码失败: ' + str(msg)[:150],
                             'data': {'openid_full': openid, 'proxy': pinned_proxy,
-                                     'device_id': dev_id}}), 400
+                                     'device_id': dev_id, 'exit_ip': fixed_exit or '',
+                                     'province': province or '', 'city': city or ''}}), 400
 
         # 2026-12-21：把真实出口 IP 随暂存一起落盘（明细/平台账号 exit_ip 来源）
-        _exit_ip = utils.get_proxy_exit((pinned_proxy or '').split('//')[-1]) or ''
+        _exit_ip = fixed_exit or utils.get_proxy_exit((pinned_proxy or '').split('//')[-1]) or ''
         # 暂存 openid/token/d 供 wx_bind 阶段用（15 分钟 TTL，覆盖等短信时长）
         st_key = CREDENTIALS_KEY_TMPL.format(merchant_id=merchant_id) + ':wxbind:' + phone
         try:
@@ -1103,7 +1180,8 @@ def login_wx_prepare():
         return jsonify({'success': True, 'data': {
             'openid': openid[:24] + '…', 'openid_full': openid,
             'd': 'yes' if d else 'no', 'reused': False,
-            'device_id': dev_id, 'proxy_url': pinned_proxy, 'proxy': pinned_proxy},
+            'device_id': dev_id, 'proxy_url': pinned_proxy, 'proxy': pinned_proxy,
+            'exit_ip': _exit_ip, 'province': province or '', 'city': city or ''},
             'message': '加强授权成功，验证码已发送'})
     except Exception as e:
         app.logger.error(f'[wx_prepare] {phone} 异常: {e}')
@@ -1143,11 +1221,12 @@ def login_wx_bind():
     app.logger.info(f'[wx_bind] {phone} d={"(bind带)" if bind_d else "(bind不带，发码带)"}')
 
     try:
-        lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+        lm, _fixed_bind = _get_login_manager_with_fixed(
+            phone, city, province, merchant_id, proxy_source, data=data)
         lm.load_credentials()
         lm.apply_location(province, city)
-        # 绑定也走造 d 的那条代理（全程同一条出口）；没有暂存就自取
-        _pin = (st.get('proxy_url') or '').strip()
+        # 绑定也走造 d 的那条代理（全程同一条出口）；请求级固定代理优先，其次暂存，没有就自取
+        _pin = (_fixed_bind or (st.get('proxy_url') or '')).strip()
         if _pin:
             lm.proxy_url = _pin
             proxies = {'http': _pin, 'https': _pin}
@@ -1415,7 +1494,8 @@ def login_session_refresh():
         return jsonify({'success': False, 'data': {}, 'message': '账号正在登录处理中，请稍后刷新'}), 423
     province, merchant_id, proxy_source = _biz_params(data)
     try:
-        manager = get_login_manager(phone, data.get('city'), province, merchant_id, proxy_source)
+        manager, _ = _get_login_manager_with_fixed(
+            phone, data.get('city'), province, merchant_id, proxy_source, data=data)
         success, result, message = manager.refresh_session(province=province, city=data.get('city'))
         return jsonify({'success': success, 'data': result, 'message': message})
     except Exception:
@@ -1521,7 +1601,7 @@ def member_open_order():
 
     # 确保有设备 d(与发码链路一致);失败不阻断入队
     try:
-        _lm = get_login_manager(phone, city, province, merchant_id, proxy_source)
+        _lm, _ = _get_login_manager_with_fixed(phone, city, province, merchant_id, proxy_source, data=data)
         _lm.apply_location(province, city)
         _lm.ensure_device()
     except Exception as e:

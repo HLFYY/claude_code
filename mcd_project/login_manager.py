@@ -201,6 +201,9 @@ class LoginManager:
         # 本轮注册钉住的代理（2026-12-14）：造 d / 发码 / 绑定 / 假启动用同一条出口。
         # 有值就优先用（探活通过才算），失效或没有才按省市自取 —— 老调用不受影响。
         self.proxy_url: str = ''
+        # 注册任务显式传入的固定代理（2026-12-25）：优先于平台固定代理 Hash，
+        # 注册入池前 Hash 里还没这个号，用它把一号一 IP 从注册第一跳锁住。
+        self.fixed_proxy_override: str = ''
 
         # 凭证文件路径
         if credentials_file is None:
@@ -350,9 +353,14 @@ class LoginManager:
             log_info(f'⚠️  写麦金卡状态失败 {self.phone}: {e}')
 
     def _fixed_proxy_url(self) -> str:
-        """账号固定代理 URL（平台 mcd_accounts.fixed_proxy 同步到共享 Redis hash）。
-        空串 = 未设置 → 走默认短效代理。每次调用直接 HGET，平台修改立即生效。
+        """固定代理 URL：请求级显式覆盖（注册任务一号一 IP）优先，其次平台固定代理 Hash。
+        空串 = 未设置 → 走默认短效代理。Hash 每次直接 HGET，平台修改立即生效。
         """
+        override = str(getattr(self, 'fixed_proxy_override', '') or '').strip()
+        if override:
+            if not override.startswith(('http://', 'https://')):
+                override = 'http://' + override
+            return override
         if not getattr(self, 'use_redis', False):
             return ''
         key = getattr(self, 'fixed_proxy_key', '')
