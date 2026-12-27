@@ -675,6 +675,9 @@ def _parse_route_proxy_response(text: str, fmt: str = 'txt') -> List[str]:
                     # 站大爷 json 带 out_ip（真实出口）与 adr（出口城市），网关 ip 只是接入地址
                     if node.get('out_ip'):
                         remember_proxy_exit(_as_ip_port(p), str(node.get('out_ip')).strip())
+                    # 烈马 json 带驼峰 outIp（真实出口），ip 只是接入网关
+                    if node.get('outIp'):
+                        remember_proxy_exit(_as_ip_port(p), str(node.get('outIp')).strip())
             for v in node.values():
                 if isinstance(v, (dict, list)):
                     out.extend(collect(v))
@@ -741,6 +744,17 @@ def _apply_region_params(url, province, city):
             if not code:
                 return url
             params_map['area'] = code
+        elif 'liemaip' in host:
+            # 烈马 province/city 均为 6 位国标码（省 440000 / 市 440300）
+            pc = config.REGION_CODE.get(prov)
+            cc = config.REGION_CODE.get(city)
+            if not pc:
+                return url
+            params_map['province'] = pc
+            if cc:
+                params_map['city'] = cc
+            else:
+                params_map.pop('city', None)
         else:
             return url
         parts = urlparse(url)
@@ -829,6 +843,10 @@ def _extract_by_final_url(entry, count=1, timeout=12,
     if 'zdtps' in url.lower():
         fmt = 'json'
         url = _force_type(url, '2')
+    # 烈马：type=0 返回 JSON 带 outIp（真实出口），type=1 仅回 "ip:port" 网关文本。
+    if 'liemaip' in url.lower():
+        fmt = 'json'
+        url = _force_type(url, '0')
     try:
         r = requests.get(url, proxies={'http': None, 'https': None}, timeout=timeout)
         text = r.text or ''

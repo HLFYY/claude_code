@@ -2392,6 +2392,83 @@ def _sync_xingyu(cfg, cur, last_ip, fixed, ip_key):
     return ok_all, steps
 
 
+# ---------- 烈马通道白名单（2026-12-27）----------
+# 开放平台：https://openapi.liemaip.com/external_api/ppy/user-white-list/{page|add|del}
+# Bearer token 属于【具体商户】（Redis Hash mkt:prod:{商户}:whitelist:liemai 的 token 字段），
+# 不在 94 配置文件、不跨商户共享。查询 body.list[].whiteListIp；增删 body {"ip": "..."}。
+def _liemai_call(base: str, path: str, token: str, payload: dict, timeout: int = 20):
+    """调一次烈马开放平台白名单接口。返回 (ok, msg, ips)。成功判据 code==0。"""
+    url = base.rstrip('/') + path
+    try:
+        r = requests.post(url, json=payload,
+                          headers={'Authorization': 'Bearer ' + token,
+                                   'Content-Type': 'application/json'},
+                          timeout=timeout)
+        body = (r.text or '')[:400]
+        try:
+            data = r.json()
+        except Exception:
+            data = {}
+        code = data.get('code')
+        ok = r.status_code == 200 and (code == 0 or code == '0')
+        b = data.get('body') or {}
+        ips = [str(x.get('whiteListIp') or '').strip()
+               for x in (b.get('list') or []) if isinstance(x, dict) and x.get('whiteListIp')]
+        return ok, 'HTTP %s %s' % (r.status_code, body), ips
+    except Exception as e:
+        return False, '%s: %s' % (type(e).__name__, str(e)[:120]), []
+
+
+def _sync_liemai(cfg, cur, last_ip, fixed, ip_key):
+    """烈马一家配置的加白同步。返回 (ok_all, steps)。"""
+    steps, ok_all = [], True
+    base = str(cfg.get('open_api_base') or 'https://openapi.liemaip.com/external_api').strip()
+    api_path = str(cfg.get('api_path') or '/ppy/user-white-list').strip()
+    token = str(cfg.get('token') or '').strip()
+    if not token:
+        return False, [{'action': 'skip', 'msg': '烈马白名单配置缺该商户的 token'}]
+
+    ok_q, ips, msg_q = _liemai_call(base, api_path + '/page', token,
+                                    {'pageNo': 1, 'pageSize': 100, 'ip': None})
+    steps.append({'action': 'query', 'ok': ok_q, 'count': len(ips), 'msg': msg_q})
+    if not ok_q:
+        return False, steps
+
+    for ip in fixed:
+        if ip in ips:
+            steps.append({'action': 'add_fixed', 'ip': ip, 'ok': True, 'msg': '已在名单'})
+            continue
+        ok, msg, _ = _liemai_call(base, api_path + '/add', token, {'ip': ip})
+        steps.append({'action': 'add_fixed', 'ip': ip, 'ok': ok, 'msg': msg})
+        ok_all = ok_all and ok
+        if ok:
+            ips = ips + [ip]
+            time.sleep(2)
+
+    if cur:
+        if cur in ips:
+            steps.append({'action': 'ensure_cur', 'ip': cur, 'ok': True, 'msg': '已在名单'})
+        else:
+            ok, msg, _ = _liemai_call(base, api_path + '/add', token, {'ip': cur})
+            steps.append({'action': 'add_new', 'ip': cur, 'ok': ok, 'msg': msg})
+            if not ok:
+                ok_all = False
+            else:
+                ips = ips + [cur]
+        # 换 IP 才删旧的（当前 IP 绝不删）
+        if last_ip and cur != last_ip and last_ip in ips:
+            ok_del, msg_del, _ = _liemai_call(base, api_path + '/del', token, {'ip': last_ip})
+            steps.append({'action': 'del_old', 'ip': last_ip, 'ok': ok_del, 'msg': msg_del})
+        try:
+            _cap_redis.set(ip_key, cur)
+        except Exception:
+            pass
+    else:
+        steps.append({'action': 'skip', 'ip': '', 'ok': False, 'msg': '取不到出口 IP'})
+        ok_all = False
+    return ok_all, steps
+
+
 @app.route('/api/proxy/whitelist/sync', methods=['POST'])
 def proxy_whitelist_sync():
     """商户代理白名单同步（商户 × 代理商多配置，2026-11-25）。
@@ -2399,6 +2476,7 @@ def proxy_whitelist_sync():
     配置来源：Redis Hash `mkt:prod:{商户}:whitelist:{provider}`（平台保存时写入，94 不连平台 DB）
       mode=url_template：add_url 必填含 {ip}、del_url 选填（神龙/站大爷，原逻辑）
       mode=xingyu：channel_id/channel_secret/open_api_base（星宇专用 JSON API）
+      mode=liemai：token（商户自己的开放平台 token）/open_api_base/api_path（烈马专用）
       fixed_ips 常驻 IP（只加不删）、enabled='1' 才同步
 
     body：{merchant_id?(不传=扫全部), force?(忽略节流)}
@@ -2473,6 +2551,8 @@ def proxy_whitelist_sync():
 
         if mode == 'xingyu':
             ok_all, steps = _sync_xingyu(cfg, cur, last_ip, fixed, ip_key)
+        elif mode == 'liemai':
+            ok_all, steps = _sync_liemai(cfg, cur, last_ip, fixed, ip_key)
         else:
             add_url = str(cfg.get('add_url') or '').strip()
             if not add_url or '{ip}' not in add_url:
