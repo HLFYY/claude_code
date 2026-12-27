@@ -863,6 +863,20 @@ def _apply_region_params(url, province, city):
                 params_map['city'] = cc
             else:
                 params_map.pop('city', None)
+        elif 'ipzan' in host:
+            # 品赞 area：6 位国标码；省级用省码，市级优先市码，直辖市用市辖区码
+            # （110100/120100/310100/500100）。94 字典缺该市码时：URL 已带 area（平台预生成的
+            # 地域链接）就保留原值，不降级成省；否则退回省码。
+            muni = {'北京': '110100', '天津': '120100', '上海': '310100', '重庆': '500100'}
+            pc = config.REGION_CODE.get(prov) or ''
+            cc = muni.get(city) or config.REGION_CODE.get(city) or ''
+            if city:
+                code = cc or params_map.get('area') or pc
+            else:
+                code = pc or params_map.get('area') or ''
+            if not code:
+                return url
+            params_map['area'] = code
         else:
             return url
         parts = urlparse(url)
@@ -886,6 +900,21 @@ def _apply_min_sess(url: str, minutes: int) -> str:
         parts = urlparse(url)
         params = {k: v[0] for k, v in parse_qs(parts.query).items()}
         host = (parts.hostname or '').lower()
+        if 'ipzan' in host:
+            # 品赞 minute 只支持 1/3/5/10/15/30：取不小于 minutes 的最小档，超过 30 取 30。
+            # 链接没带 minute（包量套餐不需要）就不补参数，避免套餐不认。
+            if 'minute' not in params:
+                return url
+            allowed = (1, 3, 5, 10, 15, 30)
+            target = next((x for x in allowed if x >= minutes), 30)
+            try:
+                cur_n = int(params.get('minute') or 0)
+            except Exception:
+                cur_n = 0
+            if cur_n >= target:
+                return url
+            params['minute'] = str(target)
+            return urlunparse(parts._replace(query=urlencode(params)))
         keys = [k for k in ('sessmin', 'timespan', 'expire_minutes') if k in params]
         if keys:
             for k in keys:

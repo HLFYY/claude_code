@@ -2471,6 +2471,148 @@ def _sync_liemai(cfg, cur, last_ip, fixed, ip_key):
     return ok_all, steps
 
 
+# ---------- 品赞（ipzan）白名单（2026-12-27）----------
+# 接口都在 https://service.ipzan.com：
+#   查询 whiteList-get?no=&userId=        data 为白名单列表（元素 id 即 IP）
+#   加白 whiteList-add {no, ip, sign, replace=1}
+#   删除 whiteList-del?no=&userId=&ip=
+# sign = hex(AES-128-ECB/PKCS7("登录密码:套餐提取密匙:unix秒"))，key=签名密匙。
+# userId/登录密码/签名密匙属于【具体商户】（Redis Hash mkt:prod:{商户}:whitelist:ipzan），
+# 不进 94 配置文件、不跨商户共享；no/secret 从 extract_url 解析。
+def _ipzan_sign(login_password: str, extract_secret: str, sign_secret: str) -> str:
+    from Crypto.Cipher import AES
+    key = (sign_secret or '').encode('utf-8')
+    if len(key) not in (16, 24, 32):
+        raise ValueError('签名密匙长度须为 16/24/32 字节（当前 %d）' % len(key))
+    raw = ('%s:%s:%d' % (login_password, extract_secret, int(time.time()))).encode('utf-8')
+    pad = AES.block_size - (len(raw) % AES.block_size)
+    raw = raw + bytes([pad]) * pad
+    return AES.new(key, AES.MODE_ECB).encrypt(raw).hex()
+
+
+def _ipzan_call(base: str, path: str, params: dict = None, json_body: dict = None,
+                timeout: int = 20):
+    """调一次品赞接口。返回 (ok, msg, data)。成功判据 code==0（数字或字符串）。"""
+    url = base.rstrip('/') + path
+    try:
+        if json_body is not None:
+            r = requests.post(url, json=json_body, timeout=timeout)
+        else:
+            r = requests.get(url, params=params or {}, timeout=timeout)
+        body = (r.text or '')[:400]
+        try:
+            data = r.json()
+        except Exception:
+            data = {}
+        code = data.get('code') if isinstance(data, dict) else None
+        ok = r.status_code == 200 and str(code) == '0'
+        msg = (data.get('message') or data.get('msg') or '') if isinstance(data, dict) else ''
+        if not ok and not msg:
+            msg = 'HTTP %s %s' % (r.status_code, body)
+        return ok, msg, (data.get('data') if isinstance(data, dict) else None)
+    except Exception as e:
+        return False, '%s: %s' % (type(e).__name__, str(e)[:120]), None
+
+
+def _ipzan_list_ips(data) -> list:
+    """品赞白名单列表：data 可能是数组或含 list/records 的对象；元素 id 即 IP。"""
+    rows = data
+    if isinstance(rows, dict):
+        rows = rows.get('list') or rows.get('records') or rows.get('rows') or []
+    out = []
+    if isinstance(rows, list):
+        for it in rows:
+            if isinstance(it, dict):
+                ip = str(it.get('id') or it.get('ip') or '').strip()
+            else:
+                ip = str(it or '').strip()
+            if ip and ip not in out:
+                out.append(ip)
+    return out
+
+
+def _sync_ipzan(cfg, cur, last_ip, fixed, ip_key):
+    """品赞一家配置的加白同步。返回 (ok_all, steps)。"""
+    from urllib.parse import urlparse, parse_qs
+    steps, ok_all = [], True
+    base = str(cfg.get('open_api_base') or 'https://service.ipzan.com').strip()
+    extract_url = str(cfg.get('extract_url') or '')
+    q = {k: v[0] for k, v in parse_qs(urlparse(extract_url).query).items()} if extract_url else {}
+    no = str(cfg.get('no') or q.get('no') or '').strip()
+    secret = str(cfg.get('secret') or q.get('secret') or '').strip()
+    user_id = str(cfg.get('user_id') or '').strip()
+    password = str(cfg.get('password') or '')
+    sign_secret = str(cfg.get('sign_secret') or '')
+    if not no or not secret:
+        return False, [{'action': 'skip', 'msg': '品赞配置缺套餐 no / secret（请重新粘贴提取链接）'}]
+    if not user_id or not password or not sign_secret:
+        return False, [{'action': 'skip', 'msg': '品赞白名单配置缺该商户的 userId / 登录密码 / 签名密匙'}]
+
+    ok_q, msg_q, data = _ipzan_call(base, '/whiteList-get', params={'no': no, 'userId': user_id})
+    ips = _ipzan_list_ips(data) if ok_q else []
+    steps.append({'action': 'query', 'ok': ok_q, 'count': len(ips), 'msg': msg_q})
+    if not ok_q:
+        return False, steps
+
+    def _sign():
+        return _ipzan_sign(password, secret, sign_secret)
+
+    # 1) 固定 IP：不在名单就加（幂等）
+    for ip in fixed:
+        if ip in ips:
+            steps.append({'action': 'add_fixed', 'ip': ip, 'ok': True, 'msg': '已在名单'})
+            continue
+        try:
+            sign = _sign()
+        except Exception as e:
+            steps.append({'action': 'add_fixed', 'ip': ip, 'ok': False, 'msg': str(e)[:120]})
+            ok_all = False
+            break
+        ok, msg, _ = _ipzan_call(base, '/whiteList-add',
+                                 json_body={'no': no, 'ip': ip, 'sign': sign, 'replace': 1})
+        steps.append({'action': 'add_fixed', 'ip': ip, 'ok': ok, 'msg': msg})
+        ok_all = ok_all and ok
+        if ok:
+            ips = ips + [ip]
+            time.sleep(1)
+
+    # 2) 动态出口
+    if cur:
+        if cur in ips:
+            steps.append({'action': 'ensure_cur', 'ip': cur, 'ok': True, 'msg': '已在名单'})
+        else:
+            # 换 IP 且旧 IP 还在名单：先删旧释放白名单位（品赞名单容量有限，
+            # 满员时 replace=1 会挤掉最早那条，可能是固定 IP）
+            if last_ip and cur != last_ip and last_ip in ips:
+                ok_del, msg_del, _ = _ipzan_call(base, '/whiteList-del',
+                                                 params={'no': no, 'userId': user_id, 'ip': last_ip})
+                steps.append({'action': 'del_old', 'ip': last_ip, 'ok': ok_del, 'msg': msg_del})
+                if ok_del:
+                    ips = [x for x in ips if x != last_ip]
+            try:
+                sign = _sign()
+            except Exception as e:
+                steps.append({'action': 'add_new', 'ip': cur, 'ok': False, 'msg': str(e)[:120]})
+                ok_all = False
+                sign = ''
+            if sign:
+                ok, msg, _ = _ipzan_call(base, '/whiteList-add',
+                                         json_body={'no': no, 'ip': cur, 'sign': sign, 'replace': 1})
+                steps.append({'action': 'add_new', 'ip': cur, 'ok': ok, 'msg': msg})
+                if not ok:
+                    ok_all = False
+                else:
+                    ips = ips + [cur]
+        try:
+            _cap_redis.set(ip_key, cur)
+        except Exception:
+            pass
+    else:
+        steps.append({'action': 'skip', 'ip': '', 'ok': False, 'msg': '取不到出口 IP'})
+        ok_all = False
+    return ok_all, steps
+
+
 @app.route('/api/proxy/whitelist/sync', methods=['POST'])
 def proxy_whitelist_sync():
     """商户代理白名单同步（商户 × 代理商多配置，2026-11-25）。
@@ -2479,6 +2621,7 @@ def proxy_whitelist_sync():
       mode=url_template：add_url 必填含 {ip}、del_url 选填（神龙/站大爷，原逻辑）
       mode=xingyu：channel_id/channel_secret/open_api_base（星宇专用 JSON API）
       mode=liemai：token（商户自己的开放平台 token）/open_api_base/api_path（烈马专用）
+      mode=ipzan：user_id/password/sign_secret（商户自己的品赞凭据）+ extract_url 里的 no/secret（品赞专用）
       fixed_ips 常驻 IP（只加不删）、enabled='1' 才同步
 
     body：{merchant_id?(不传=扫全部), force?(忽略节流)}
@@ -2541,9 +2684,9 @@ def proxy_whitelist_sync():
         del_url = str(cfg.get('del_url') or '').strip()
         # 商户自定义固定 IP + 全局常驻 IP（config.GLOBAL_FIXED_IPS），去重且顺序稳定。
         # 常驻 IP 无条件加白（只加不删），商户不用在后台手填。
-        # 烈马套餐白名单上限 5 条，加新会自动挤掉最旧；不叠加全局常驻 IP，
+        # 烈马/品赞的白名单有名额上限且加新会自动挤掉最旧；不叠加全局常驻 IP，
         # 只保商户自己填的固定 IP + 当前出口，避免互挤把当前出口顶掉。
-        global_ips = [] if mode == 'liemai' else list(GLOBAL_FIXED_IPS)
+        global_ips = [] if mode in ('liemai', 'ipzan') else list(GLOBAL_FIXED_IPS)
         fixed = []
         for ip in [x.strip() for x in str(cfg.get('fixed_ips') or '').split(',') if x.strip()] + global_ips:
             if ip not in fixed:
@@ -2558,6 +2701,8 @@ def proxy_whitelist_sync():
             ok_all, steps = _sync_xingyu(cfg, cur, last_ip, fixed, ip_key)
         elif mode == 'liemai':
             ok_all, steps = _sync_liemai(cfg, cur, last_ip, fixed, ip_key)
+        elif mode == 'ipzan':
+            ok_all, steps = _sync_ipzan(cfg, cur, last_ip, fixed, ip_key)
         else:
             add_url = str(cfg.get('add_url') or '').strip()
             if not add_url or '{ip}' not in add_url:
