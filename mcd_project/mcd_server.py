@@ -2411,10 +2411,12 @@ def _liemai_call(base: str, path: str, token: str, payload: dict, timeout: int =
             data = {}
         code = data.get('code')
         ok = r.status_code == 200 and (code == 0 or code == '0')
-        b = data.get('body') or {}
+        b = data.get('body')
+        if not isinstance(b, dict):
+            b = {}
         ips = [str(x.get('whiteListIp') or '').strip()
                for x in (b.get('list') or []) if isinstance(x, dict) and x.get('whiteListIp')]
-        return ok, 'HTTP %s %s' % (r.status_code, body), ips
+        return ok, ('HTTP %s' % r.status_code if ok else 'HTTP %s %s' % (r.status_code, body)), ips
     except Exception as e:
         return False, '%s: %s' % (type(e).__name__, str(e)[:120]), []
 
@@ -2428,7 +2430,7 @@ def _sync_liemai(cfg, cur, last_ip, fixed, ip_key):
     if not token:
         return False, [{'action': 'skip', 'msg': '烈马白名单配置缺该商户的 token'}]
 
-    ok_q, ips, msg_q = _liemai_call(base, api_path + '/page', token,
+    ok_q, msg_q, ips = _liemai_call(base, api_path + '/page', token,
                                     {'pageNo': 1, 'pageSize': 100, 'ip': None})
     steps.append({'action': 'query', 'ok': ok_q, 'count': len(ips), 'msg': msg_q})
     if not ok_q:
