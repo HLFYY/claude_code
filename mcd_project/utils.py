@@ -153,12 +153,120 @@ def _to_cn_region(raw: str) -> str:
     return _PINYIN_TO_CN.get(key, '')
 
 
+def _split_cn_place(place: str):
+    """把 '广东省广州市' / '青海省' / '北京市' / '广西壮族自治区南宁市' 拆成 (省, 市) 简称。"""
+    s = re.sub(r'\s+', '', place or '')
+    if not s:
+        return '', ''
+    prov = city = ''
+    m = re.match(r'^(.+?(?:壮族自治区|回族自治区|维吾尔自治区|自治区|特别行政区|省))?(.*)$', s)
+    if m and m.group(1):
+        prov = m.group(1)
+        for suf in ('壮族自治区', '回族自治区', '维吾尔自治区', '自治区', '特别行政区', '省'):
+            if prov.endswith(suf):
+                prov = prov[:-len(suf)]
+                break
+        rest = (m.group(2) or '').strip()
+    else:
+        rest = s
+    if rest.endswith(('市', '自治州', '地区', '盟')):
+        city = _norm_city_name(rest) if rest.endswith('市') else rest
+    if city in _MUNICIPALITIES:
+        prov = city
+    if prov in _MUNICIPALITIES:
+        city = prov
+    return prov, city
+
+
+def _lookup_baidu_exit(exit_ip: str):
+    """百度 IP 归属（第三判据）：opendata 接口 location 形如 '广东省广州市 移动'。返回 (省, 市)。"""
+    try:
+        resp = requests.get('https://opendata.baidu.com/api.php',
+                            params={'query': exit_ip, 'co': '', 'resource_id': '6006', 'oe': 'utf8'},
+                            timeout=2.0)
+        data = resp.json() if resp.status_code == 200 else {}
+        rows = data.get('data') or []
+        loc = str((rows[0] or {}).get('location') or '').strip() if rows else ''
+        if not loc:
+            return '', ''
+        token = loc.split()[0]
+        prov, city = _split_cn_place(token)
+        return _to_cn_region(prov) or prov, _to_cn_region(city) or city
+    except Exception:
+        return '', ''
+
+
+def _lookup_ip138_exit(exit_ip: str):
+    """ip138 归属（第四判据）：页面内嵌 var ip_result = {...} JSON（GB18030）。返回 (省, 市)。"""
+    try:
+        resp = requests.get('https://www.ip138.com/iplookup.asp',
+                            params={'ip': exit_ip, 'action': '2'},
+                            headers={'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+                                                   'AppleWebKit/537.36 (KHTML, like Gecko) '
+                                                   'Chrome/120 Safari/537.36'},
+                            timeout=2.0)
+        if resp.status_code != 200:
+            return '', ''
+        html = resp.content.decode('gb18030', 'ignore')
+        m = re.search(r'var\s+ip_result\s*=\s*(\{.*?\})\s*;', html, re.S)
+        if not m:
+            return '', ''
+        d = json.loads(m.group(1))
+        rows = d.get('ip_c_list') or []
+        if rows and isinstance(rows[0], dict):
+            prov, city = rows[0].get('prov') or '', rows[0].get('city') or ''
+            if prov or city:
+                return _to_cn_region(prov) or prov, _to_cn_region(city) or city
+        loc = str(d.get('ASN归属地') or '').strip()
+        if not loc:
+            return '', ''
+        prov, city = _split_cn_place(loc.split()[0])
+        return _to_cn_region(prov) or prov, _to_cn_region(city) or city
+    except Exception:
+        return '', ''
+
+
+def _vote_exit_region(exit_ip, api_prov, api_city, info_prov, info_city):
+    """ip-api 与 ipinfo 省份冲突时的裁决：加百度 + ip138 两家国内源做第三判据，四票取多数。
+
+    ipinfo 会把移动大网段整段标成上海（112.63.19.221 实测），ip-api 对移动 IP 也会漂；
+    百度/ip138 是国内 IP 库，同票时优先国内源（ip138 > 百度 > ip-api > ipinfo）。
+    """
+    bd_prov, bd_city = _lookup_baidu_exit(exit_ip)
+    i138_prov, i138_city = _lookup_ip138_exit(exit_ip)
+    candidates = [
+        (i138_prov, i138_city),
+        (bd_prov, bd_city),
+        (api_prov, api_city),
+        (info_prov, info_city),
+    ]
+    votes = {}
+    for prov, _ in candidates:
+        if prov:
+            votes[prov] = votes.get(prov, 0) + 1
+    if not votes:
+        return api_prov or info_prov, api_city or info_city
+    best = max(votes.values())
+    for prov, city in candidates:
+        if prov and votes.get(prov) == best:
+            if prov in _MUNICIPALITIES:
+                city = prov
+            if not city:
+                for p2, c2 in candidates:
+                    if p2 == prov and c2:
+                        city = c2
+                        break
+            return prov, city
+    return api_prov, info_city
+
+
 def _resolve_exit_city(exit_ip: str) -> None:
     """解析出口 IP 的归属省+城市（提取代理时同步调一次，总上限 ~3 秒）。
 
     ip-api 中文城市更细，但部分国内移动 IP 会误标成北京西城区（117.166.x 实测），
-    所以再查一次 ipinfo 校对；省份以 ipinfo（能翻译成中文时）优先，两者省份一致时
-    城市仍用 ip-api 的中文结果。解析失败就空着，绝不阻断注册。"""
+    所以再查一次 ipinfo 校对；两者省份冲突时再查百度 + ip138 两家国内源，四票取多数
+    （见 _vote_exit_region），仍冲突按 ip138 > 百度 > ip-api > ipinfo 的顺序取。
+    解析失败就空着，绝不阻断注册。"""
     api_prov = api_city = ''
     try:
         resp = requests.get('http://ip-api.com/json/%s?lang=zh-CN&fields=status,city,regionName'
@@ -187,8 +295,8 @@ def _resolve_exit_city(exit_ip: str) -> None:
         pass
     province = info_prov or api_prov
     if info_prov and api_prov and info_prov != api_prov:
-        # 省份冲突时以 ipinfo 为准，避免 ip-api 把江西移动误标成北京；城市也不回退到错误的 ip-api 结果
-        city = info_city
+        # 省份冲突：百度 + ip138 第三判据四票取多数，避免 ipinfo 把移动段整段标成上海
+        province, city = _vote_exit_region(exit_ip, api_prov, api_city, info_prov, info_city)
     else:
         city = api_city or info_city
     if province in _MUNICIPALITIES:
