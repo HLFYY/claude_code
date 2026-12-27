@@ -2541,8 +2541,11 @@ def proxy_whitelist_sync():
         del_url = str(cfg.get('del_url') or '').strip()
         # 商户自定义固定 IP + 全局常驻 IP（config.GLOBAL_FIXED_IPS），去重且顺序稳定。
         # 常驻 IP 无条件加白（只加不删），商户不用在后台手填。
+        # 烈马套餐白名单上限 5 条，加新会自动挤掉最旧；不叠加全局常驻 IP，
+        # 只保商户自己填的固定 IP + 当前出口，避免互挤把当前出口顶掉。
+        global_ips = [] if mode == 'liemai' else list(GLOBAL_FIXED_IPS)
         fixed = []
-        for ip in [x.strip() for x in str(cfg.get('fixed_ips') or '').split(',') if x.strip()] + list(GLOBAL_FIXED_IPS):
+        for ip in [x.strip() for x in str(cfg.get('fixed_ips') or '').split(',') if x.strip()] + global_ips:
             if ip not in fixed:
                 fixed.append(ip)
         cur = utils.get_egress_ip()
