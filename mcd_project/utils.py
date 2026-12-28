@@ -260,45 +260,71 @@ def _vote_exit_region(exit_ip, api_prov, api_city, info_prov, info_city):
     return api_prov, info_city
 
 
-def _resolve_exit_city(exit_ip: str) -> None:
-    """解析出口 IP 的归属省+城市（提取代理时同步调一次，总上限 ~3 秒）。
-
-    ip-api 中文城市更细，但部分国内移动 IP 会误标成北京西城区（117.166.x 实测），
-    所以再查一次 ipinfo 校对；两者省份冲突时再查百度 + ip138 两家国内源，四票取多数
-    （见 _vote_exit_region），仍冲突按 ip138 > 百度 > ip-api > ipinfo 的顺序取。
-    解析失败就空着，绝不阻断注册。"""
-    api_prov = api_city = ''
+def _lookup_ipapi_exit(exit_ip: str):
+    """ip-api 归属（海外源，兜底）：返回 (省, 市)。"""
     try:
         resp = requests.get('http://ip-api.com/json/%s?lang=zh-CN&fields=status,city,regionName'
                             % exit_ip, timeout=2.0)
         data = resp.json() if resp.status_code == 200 else {}
         if data.get('status') == 'success':
-            api_prov = _to_cn_region(data.get('regionName') or '')
+            prov = _to_cn_region(data.get('regionName') or '')
             _city = (data.get('city') or '').strip()
             # 直辖市的 city 常是「西城区」这种区县名，取 regionName（北京市→北京）
-            if _city.endswith(('区', '县')) and api_prov:
-                _city = api_prov
-            api_city = _to_cn_region(_city)
+            if _city.endswith(('区', '县')) and prov:
+                _city = prov
+            return prov, _to_cn_region(_city)
     except Exception:
         pass
-    info_prov = info_city = ''
+    return '', ''
+
+
+def _lookup_ipinfo_exit(exit_ip: str):
+    """ipinfo 归属（海外源，兜底）：返回 (省, 市)。"""
     try:
         # 94 上的 requests 没有装 brotli，不声明 identity/gzip 会拿到 br 乱码导致 json 解析失败
         resp = requests.get('https://ipinfo.io/%s/json' % exit_ip, timeout=1.5,
                             headers={'Accept-Encoding': 'identity'})
         data = resp.json() if resp.status_code == 200 else {}
-        info_prov = _to_cn_region(data.get('region') or '')
-        info_city = _to_cn_region(data.get('city') or '')
-        if info_prov in _MUNICIPALITIES:
-            info_city = info_prov
+        prov = _to_cn_region(data.get('region') or '')
+        city = _to_cn_region(data.get('city') or '')
+        if prov in _MUNICIPALITIES:
+            city = prov
+        return prov, city
     except Exception:
         pass
-    province = info_prov or api_prov
-    if info_prov and api_prov and info_prov != api_prov:
-        # 省份冲突：百度 + ip138 第三判据四票取多数，避免 ipinfo 把移动段整段标成上海
+    return '', ''
+
+
+def _resolve_exit_city(exit_ip: str) -> None:
+    """解析出口 IP 的归属省+城市（提取代理时同步调一次，总上限 ~4 秒）。
+
+    2026-12-28 用户定：以国内源为准（与后台代理配置「测真实 IP」的 IPIP 国内库同口径）。
+    实测 183.15.239.3：ip-api 报「广东/广州」，百度/ip138 均报「广东/深圳」，海外库对
+    国内移动/宽带段的城市级常漂。优先 ip138 > 百度，两家省份一致直接采用；省份冲突才
+    拉 ip-api/ipinfo 四票裁决（同票国内源优先）；国内源全失败才回退海外源。
+    解析失败就空着，绝不阻断注册。"""
+    i138_prov, i138_city = _lookup_ip138_exit(exit_ip)
+    bd_prov, bd_city = _lookup_baidu_exit(exit_ip)
+    if i138_prov and bd_prov and i138_prov != bd_prov:
+        # 两家国内源省份冲突：拉海外源四票裁决（同票国内源优先）
+        api_prov, api_city = _lookup_ipapi_exit(exit_ip)
+        info_prov, info_city = _lookup_ipinfo_exit(exit_ip)
         province, city = _vote_exit_region(exit_ip, api_prov, api_city, info_prov, info_city)
     else:
-        city = api_city or info_city
+        province = city = ''
+        for p, c in ((i138_prov, i138_city), (bd_prov, bd_city)):
+            if not province and p:
+                province, city = p, c
+            elif p == province and not city and c:
+                city = c
+        if not province:
+            # 国内源全失败：回退海外源，省份冲突仍走四票（避免 ipinfo 把移动段标成上海）
+            api_prov, api_city = _lookup_ipapi_exit(exit_ip)
+            info_prov, info_city = _lookup_ipinfo_exit(exit_ip)
+            province = info_prov or api_prov
+            city = api_city or info_city
+            if info_prov and api_prov and info_prov != api_prov:
+                province, city = _vote_exit_region(exit_ip, api_prov, api_city, info_prov, info_city)
     if province in _MUNICIPALITIES:
         city = province
     now = time.time()
