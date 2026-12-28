@@ -267,11 +267,18 @@ class LoginManager:
           - 省/市都没传 → 取凭证里已绑定的省/市;
           - 传了省【或】市 → 用传入值(不取凭证);
           - 账号未绑定(凭证无省市) → 把生效省市写入凭证绑定;已绑定 → 不动这2字段(换城市需显式调 set_location)。
+          - 【仅券号】acc_MEDDY… 前缀（2026-12-28 用户定）：出口代理恒用号绑定的出生省市，
+            忽略请求传入的省市——券号池派号不看省份、券单跨省接单时客户端会传
+            「全国+订单城市」，旧逻辑直接采用 → 星宇地域参数查无此组合返回空 →
+            进店/清车失败无可用代理（且未绑定券号会被写入矛盾省市永久污染凭证）。
+            券号换城市仍走显式 set_location。普通账号行为不变。
         返回 (province, city)。
         """
         req_province = (req_province or '').strip()
         req_city = (req_city or '').strip()
-        if not req_province and not req_city:
+        if (self.province_bound or self.city_bound) and self.phone.startswith('acc_MEDDY'):
+            eff_p, eff_c = self.province_bound, self.city_bound
+        elif not req_province and not req_city:
             eff_p, eff_c = self.province_bound or '', self.city_bound or ''
         else:
             eff_p, eff_c = req_province, req_city
