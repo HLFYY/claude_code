@@ -577,8 +577,7 @@ def login_send_code():
     eff_province, eff_city = province, city
     pinned_proxy = ''
     if custom_d:
-        if fixed_url:
-            return jsonify({'success': False, 'message': '固定代理模式要求 D 与账号同 IP，不能使用指定 D 值'}), 400
+        # 外部/指定 D 值：代理仍按任务配置（含固定代理），只替换 D 字符串
         # 指定 D 值：直接用用户给的 d，token 现生成。轻校验长度，避免格式明显不对的 d 白白浪费一次发码。
         if len(custom_d) < 60:
             return jsonify({'success': False,
@@ -797,7 +796,7 @@ def login_verify():
 
 def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
                       retry_n=0, avoid_proxy='', same_ip=False,
-                      fixed_proxy='', fixed_exit=''):
+                      fixed_proxy='', fixed_exit='', custom_d=''):
     """复用同一个授权身份 给另一个手机号发码（2026-12-06）。
 
     背景：一次取码花 0.3 积分，换来的 openid 是「这个授权」的身份，与手机号无关。
@@ -840,7 +839,18 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
         # 2026-12-22：「D与账号一致」换号复用时不能沿用上一个号那条代理和 D，
         # 每个号都必须现取新出口、现造新 D；707053 重试也同理。
         _fixed_proxy = lm._fixed_proxy_url()
-        _need_new_d = bool(same_ip or retry_n > 0 or fixed_proxy)
+        # 外部/指定 D：必须原样沿用，绝不因为重试/换号再现造 D，也不做造 D 老化
+        if custom_d:
+            if len(custom_d) < 60:
+                return jsonify({'success': False, 'message': '外部 D 值格式不对（长度 < 60）'}), 400
+            d = custom_d
+            _device_id = st_open.get('device_id', '') or ''
+            try:
+                set_active_d(d)
+            except Exception:
+                pass
+            app.logger.info(f'[wx_prepare] {phone} 复用外部D d={d[:14]}…（不造D、不老化）')
+        _need_new_d = False if custom_d else bool(same_ip or retry_n > 0 or fixed_proxy)
         _pin = (st_open.get('proxy_url') or '').strip()
         if _fixed_proxy:
             _pin = _fixed_proxy
@@ -986,7 +996,8 @@ def login_wx_prepare():
                                  retry_n=int(data.get('retry') or 0),
                                  avoid_proxy=str(data.get('avoid_proxy') or '').strip(),
                                  same_ip=bool(data.get('d_account_same')),
-                                 fixed_proxy=fixed_url, fixed_exit=fixed_exit)
+                                 fixed_proxy=fixed_url, fixed_exit=fixed_exit,
+                                 custom_d=custom_d)
     if not phone or not wx_code:
         return jsonify({'success': False, 'message': '缺少 phone 或 wx_code'}), 400
     try:
@@ -1834,32 +1845,73 @@ def universal_mcd_api(function_name):
     if pin_proxy_arg and proxy_used:
         g.proxy_meta = {'proxy': str(proxy_used.get('http') or '').replace('http://', '').replace('https://', '')}
 
-    # 领券专用：券号导入的账号凭证里没有数美设备 d（d 为空会直接 706190「账号环境存在异常」）。
-    # 领券前用本次实际出口代理去农场现造一只同出口 d，保证「D 值出生 IP = 请求出口 IP」。
+    # 领券专用：没有 d 时，用本次实际出口代理去农场现造同出口 d。
+    # 农场也可能用不了当前代理（例如 407 未加白/代理失效）：必须换新出口再重造 D，
+    # 不能把同一条不可用代理反复重试（文档硬约束：换 IP 必须重取 D）。
     if function_name == 'bind_coupons' and not str(params.get('d') or '').strip():
-        proxy_addr = ''
-        if isinstance(proxy_used, dict):
-            proxy_addr = str(proxy_used.get('http') or proxy_used.get('https') or '')
-        if not proxy_addr:
-            return jsonify({'success': False, 'message': '领券造D失败：本次请求没有可用出口代理'}), 503
-        try:
-            from d_farm import fetch_d as _fetch_d
-            dev = _fetch_d(proxy_addr, retries=2, timeout=15)
-            params['d'] = str(dev.get('d') or '')
-            mcd_api.set_active_d(params['d'])
-            # 新造的 D 先老化再用，避免刚出生的设备立刻领券被判环境异常(706190)
-            # 默认老化 30 秒，可用 MCD_D_AGE_SECONDS 显式覆盖
+        from d_farm import fetch_d as _fetch_d
+        _d_ok = False
+        _last_d_err = ''
+        for _d_try in range(1, 4):
+            _px = params.get('proxies')
+            proxy_addr = ''
+            if isinstance(_px, dict):
+                proxy_addr = str(_px.get('http') or _px.get('https') or '')
+            if not proxy_addr:
+                _last_d_err = '本次请求没有可用出口代理'
+                break
             try:
-                _env_age = os.getenv("MCD_D_AGE_SECONDS")
-                d_age = float(_env_age) if _env_age else 30.0
-            except Exception:
-                d_age = 30.0
-            if d_age > 0:
-                time.sleep(d_age)
-            app.logger.info(f"[bind_coupons] {phone} 凭证无d，已用本次出口代理现造D len={len(params['d'])} 老化{d_age:.1f}s")
-        except Exception as e:
-            app.logger.error(f"[bind_coupons] {phone} 领券造D失败: {e}")
-            return jsonify({'success': False, 'message': f'领券造D失败: {e}'}), 503
+                dev = _fetch_d(proxy_addr, retries=1, timeout=15)
+                _d_val = str((dev or {}).get('d') or '').strip()
+                if not _d_val:
+                    raise RuntimeError('农场返回空 d')
+                params['d'] = _d_val
+                mcd_api.set_active_d(_d_val)
+                _d_ok = True
+                break
+            except Exception as _de:
+                _last_d_err = str(_de)
+                app.logger.warning(f"[bind_coupons] {phone} 第{_d_try}次造D失败 proxy={proxy_addr}: {_de}")
+                if _d_try >= 3 or _fixed_url:
+                    break
+                # 拉黑这条代理，换一条可用新出口，再用新出口造 D
+                try:
+                    _ip_port = proxy_addr.replace('http://', '').replace('https://', '').strip().strip('/')
+                    utils.mark_proxy_bad(_ip_port, source=proxy_source, merchant_id=merchant_id,
+                                         reason='领券造D失败')
+                except Exception:
+                    pass
+                try:
+                    _npx = login_manager.get_login_proxy(is_send_code=False, force_new=True)
+                except Exception as _pe:
+                    _last_d_err = f'{_last_d_err}; 换代理失败: {_pe}'
+                    break
+                if not _npx:
+                    _last_d_err = f'{_last_d_err}; 无可用新代理'
+                    break
+                params['proxies'] = _npx
+                proxy_used = _npx
+                try:
+                    login_manager._set_proxy_meta(_npx, getattr(login_manager, 'city', '') or '')
+                    g.proxy_meta = getattr(login_manager, 'last_proxy_meta', None) or g.proxy_meta
+                except Exception:
+                    g.proxy_meta = {'proxy': proxy_addr.replace('http://', '').replace('https://', '')}
+        if not _d_ok:
+            app.logger.error(f"[bind_coupons] {phone} 领券造D失败: {_last_d_err}")
+            return jsonify({'success': False, 'message': f'领券造D失败: {_last_d_err}'}), 503
+        # 新造的 D 先老化再用，避免刚出生的设备立刻领券被判环境异常(706190)
+        # 默认老化 90 秒（与注册造 D 对齐；实测 60 秒领券仍会 706190），可用 MCD_D_AGE_SECONDS 覆盖
+        try:
+            _env_age = os.getenv("MCD_D_AGE_SECONDS")
+            d_age = float(_env_age) if _env_age else 90.0
+        except Exception:
+            d_age = 90.0
+        if d_age > 0:
+            time.sleep(d_age)
+        _px_used = ''
+        if isinstance(params.get('proxies'), dict):
+            _px_used = str(params['proxies'].get('http') or params['proxies'].get('https') or '')
+        app.logger.info(f"[bind_coupons] {phone} 凭证无d，已用本次出口代理现造D len={len(params['d'])} 老化{d_age:.1f}s proxy={_px_used}")
     if function_name == 'bind_coupons':
         # 把本次实际使用的 d 回传给调用方（账号系统会落表，后续领券复用同一只 D，避免 706226）
         g.mcd_d_used = str(params.get('d') or '')
