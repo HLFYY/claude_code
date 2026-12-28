@@ -1805,8 +1805,28 @@ def universal_mcd_api(function_name):
             params['refresh_token'] = login_manager.refresh_token
     # 5. 自动获取代理（如果有 phone 参数且函数支持 proxies）
     proxy_used = None
+    # pin_proxy 也要先过黑名单：已判定失效的代理不能再被 pin 住继续用（否则后面的活动会全部死在同一条代理上）
+    _pin_bad = False
+    if pin_proxy_arg and 'proxies' in sig.parameters:
+        _pin_addr = pin_proxy_arg.replace('http://', '').replace('https://', '').strip().strip('/')
+        try:
+            _pin_bad = utils.is_proxy_bad(_pin_addr, source=proxy_source, merchant_id=merchant_id)
+        except Exception:
+            _pin_bad = False
+        if _pin_bad:
+            app.logger.warning(f"[{function_name}] {phone} pin_proxy 已进黑名单，丢弃旧 D/旧代理改走自动选出口: {_pin_addr}")
+            params.pop('d', None)
+            pin_proxy_arg = ''
+            force_new_proxy = True
     # 2026-12-25：账号固定代理优先级最高，pin_proxy / 自动短效都让位
     _fixed_url = getattr(login_manager, '_fixed_proxy_url', lambda: '')()
+    # 2026-12-28：领券无 D 需现造并老化 90s，若沿用查券时的短效出口，老化期间代理可能过期（18318828263 实测复用 93s 后失效）。
+    # 无固定代理时，造 D 这一步丢弃 pin_proxy，强制取一条全新出口（D、造D、领券仍同一出口）。
+    if function_name == 'bind_coupons' and not str(params.get('d') or '').strip() and not _fixed_url:
+        if pin_proxy_arg:
+            app.logger.info(f"[bind_coupons] {phone} 无D需现造，丢弃旧 pin_proxy={pin_proxy_arg}，强制取新出口")
+        pin_proxy_arg = ''
+        force_new_proxy = True
     if _fixed_url and 'proxies' in sig.parameters:
         params['proxies'] = {'http': _fixed_url, 'https': _fixed_url}
         login_manager._set_proxy_meta(params['proxies'], getattr(login_manager, 'city', '') or '')
@@ -1850,6 +1870,8 @@ def universal_mcd_api(function_name):
     # 不能把同一条不可用代理反复重试（文档硬约束：换 IP 必须重取 D）。
     if function_name == 'bind_coupons' and not str(params.get('d') or '').strip():
         from d_farm import fetch_d as _fetch_d
+        from d_farm import fetch_ishumei_via_proxy as _fetch_ishumei
+        from d_farm import fetch_d_5185_via_proxy as _fetch_d5185
         _d_ok = False
         _last_d_err = ''
         for _d_try in range(1, 4):
@@ -1861,11 +1883,42 @@ def universal_mcd_api(function_name):
                 _last_d_err = '本次请求没有可用出口代理'
                 break
             try:
-                dev = _fetch_d(proxy_addr, retries=1, timeout=15)
+                # V44.3 前置链：ishumei:6677（D + ep + data vdata）→ d:5185（仅 D）→ gen:8088（旧主链）
+                dev = None
+                _d_src = ''
+                try:
+                    dev = _fetch_ishumei(proxy_addr, retries=1, timeout=28)
+                    _d_src = 'ishumei'
+                except Exception as _e_ish:
+                    app.logger.warning(f"[bind_coupons] {phone} ishumei:6677 失败，转 d:5185: {_e_ish}")
+                    try:
+                        dev = _fetch_d5185(proxy_addr, retries=1, timeout=22)
+                        _d_src = 'd5185'
+                    except Exception as _e_5185:
+                        app.logger.warning(f"[bind_coupons] {phone} d:5185 失败，转 gen:8088: {_e_5185}")
+                        dev = _fetch_d(proxy_addr, retries=1, timeout=15)
+                        _d_src = 'gen'
                 _d_val = str((dev or {}).get('d') or '').strip()
                 if not _d_val:
-                    raise RuntimeError('农场返回空 d')
+                    raise RuntimeError(f'{_d_src} 返回空 d')
                 params['d'] = _d_val
+                # newReceive 需要 deviceToken：用返回的 deviceId（d 的首位 B 后即为 deviceId）
+                _dev_id = str((dev or {}).get('device_id') or '').strip()
+                if not _dev_id:
+                    _dev_id = _d_val[1:] if _d_val.startswith('B') else _d_val
+                params['device_token'] = _dev_id
+                # ishumei 同时带回 web vdata(ep/data)，供 newReceive/bind 直接使用，不再本地伪造 vdata
+                if _d_src == 'ishumei' and (dev or {}).get('ep') and (dev or {}).get('data'):
+                    params['vdata'] = {
+                        'type': 'web',
+                        'ep': str(dev.get('ep') or ''),
+                        'version': '1.0.0',
+                        'data': str(dev.get('data') or ''),
+                    }
+                    app.logger.info(f"[bind_coupons] {phone} ishumei 同时取得 vdata ep_len={len(params['vdata']['ep'])} data_len={len(params['vdata']['data'])}")
+                else:
+                    params.pop('vdata', None)
+                app.logger.info(f"[bind_coupons] {phone} 造D来源={_d_src} d_len={len(_d_val)} proxy={proxy_addr}")
                 mcd_api.set_active_d(_d_val)
                 _d_ok = True
                 break
@@ -1899,13 +1952,14 @@ def universal_mcd_api(function_name):
         if not _d_ok:
             app.logger.error(f"[bind_coupons] {phone} 领券造D失败: {_last_d_err}")
             return jsonify({'success': False, 'message': f'领券造D失败: {_last_d_err}'}), 503
-        # 新造的 D 先老化再用，避免刚出生的设备立刻领券被判环境异常(706190)
-        # 默认老化 90 秒（与注册造 D 对齐；实测 60 秒领券仍会 706190），可用 MCD_D_AGE_SECONDS 覆盖
+        # 领券链路按《领券动作_原始分析》/ V44.3 流程：拿到 D/vdata 后直接发领券请求，
+        # 没有“新造 D 老化”步骤（注册发码也是不老化直接发码）。
+        # 仅保留 MCD_D_AGE_SECONDS 环境变量作为人工调试开关，默认 0 不等待。
         try:
             _env_age = os.getenv("MCD_D_AGE_SECONDS")
-            d_age = float(_env_age) if _env_age else 90.0
+            d_age = float(_env_age) if _env_age else 0.0
         except Exception:
-            d_age = 90.0
+            d_age = 0.0
         if d_age > 0:
             time.sleep(d_age)
         _px_used = ''
@@ -2629,9 +2683,30 @@ def _sync_ipzan(cfg, cur, last_ip, fixed, ip_key):
 
     # 2) 动态出口
     if cur:
+        added_cur = False
         if cur in ips:
             steps.append({'action': 'ensure_cur', 'ip': cur, 'ok': True, 'msg': '已在名单'})
+            added_cur = True
         else:
+            # 品赞白名单仅支持 1 秒 1 次请求；新增失败时重试并回滚旧 IP，避免出现白名单空窗
+            def _add_with_retry(ip, tries=3):
+                last = ''
+                for i in range(tries):
+                    if i > 0:
+                        time.sleep(1.5 * i)
+                    try:
+                        sgn = _sign()
+                    except Exception as e:
+                        return False, str(e)[:120]
+                    ok_add, msg_add, _ = _ipzan_call(
+                        base, '/whiteList-add',
+                        json_body={'no': no, 'ip': ip, 'sign': sgn, 'replace': 1})
+                    last = msg_add
+                    if ok_add:
+                        return True, msg_add
+                return False, last
+
+            removed_old = False
             # 换 IP 且旧 IP 还在名单：先删旧释放白名单位（品赞名单容量有限，
             # 满员时 replace=1 会挤掉最早那条，可能是固定 IP）
             if last_ip and cur != last_ip and last_ip in ips:
@@ -2640,24 +2715,28 @@ def _sync_ipzan(cfg, cur, last_ip, fixed, ip_key):
                 steps.append({'action': 'del_old', 'ip': last_ip, 'ok': ok_del, 'msg': msg_del})
                 if ok_del:
                     ips = [x for x in ips if x != last_ip]
-            try:
-                sign = _sign()
-            except Exception as e:
-                steps.append({'action': 'add_new', 'ip': cur, 'ok': False, 'msg': str(e)[:120]})
+                    removed_old = True
+                    time.sleep(1.2)  # 品赞白名单接口 1 秒限 1 次
+            ok, msg = _add_with_retry(cur)
+            steps.append({'action': 'add_new', 'ip': cur, 'ok': ok, 'msg': msg})
+            if ok:
+                ips = ips + [cur]
+                added_cur = True
+            else:
                 ok_all = False
-                sign = ''
-            if sign:
-                ok, msg, _ = _ipzan_call(base, '/whiteList-add',
-                                         json_body={'no': no, 'ip': cur, 'sign': sign, 'replace': 1})
-                steps.append({'action': 'add_new', 'ip': cur, 'ok': ok, 'msg': msg})
-                if not ok:
-                    ok_all = False
-                else:
-                    ips = ips + [cur]
-        try:
-            _cap_redis.set(ip_key, cur)
-        except Exception:
-            pass
+                # 新增新 IP 失败时把旧 IP 加回去，避免白名单里一个都没有
+                if removed_old:
+                    time.sleep(1.2)
+                    ok_rb, msg_rb = _add_with_retry(last_ip)
+                    steps.append({'action': 'rollback_old', 'ip': last_ip, 'ok': ok_rb, 'msg': msg_rb})
+                    if ok_rb:
+                        ips = ips + [last_ip]
+        # 只有当前 IP 真在白名单里才更新 last_ip；否则保留旧值，下次同步继续修复
+        if added_cur:
+            try:
+                _cap_redis.set(ip_key, cur)
+            except Exception:
+                pass
     else:
         steps.append({'action': 'skip', 'ip': '', 'ok': False, 'msg': '取不到出口 IP'})
         ok_all = False
@@ -2796,6 +2875,33 @@ def proxy_whitelist_sync():
             pass
         results.append({'merchant_id': m, 'provider': provider, 'ok': ok_all,
                         'egress': cur, 'last_ip': last_ip, 'steps': steps[:8]})
+
+    # 品赞等限流失败后自动补一次（隔 2 秒）：避免一次同步失败留下空窗
+    if any(r.get('provider') == 'ipzan' and not r.get('ok') for r in results):
+        time.sleep(2)
+        for r in results:
+            if r.get('provider') != 'ipzan' or r.get('ok'):
+                continue
+            try:
+                m = r['merchant_id']
+                key = 'mkt:prod:%s:whitelist:ipzan' % m
+                cfg = _cap_redis.hgetall(key)
+                if not cfg or str(cfg.get('enabled') or '') != '1':
+                    continue
+                cur = utils.get_egress_ip()
+                last_ip = _cap_redis.get(key + ':last_ip') or ''
+                fixed = [x.strip() for x in str(cfg.get('fixed_ips') or '').split(',') if x.strip()]
+                ok_all, steps = _sync_ipzan(cfg, cur, last_ip, fixed, key + ':last_ip')
+                r['ok'] = ok_all
+                r['egress'] = cur
+                r['last_ip'] = last_ip
+                r['steps'] = steps[:8]
+                r['retried'] = True
+                _cap_redis.set(key + ':last_sync', str(int(time.time())))
+                _cap_redis.hset(key, 'last_sync_msg',
+                                ('OK ' if ok_all else 'FAIL ') + time.strftime('%Y-%m-%d %H:%M:%S'))
+            except Exception as e:
+                app.logger.warning('[whitelist-sync] 品赞自动重试失败 merchant=%s err=%s' % (r.get('merchant_id'), e))
 
     app.logger.info('[whitelist-sync] 同步配置数=%d' % len(results))
     return jsonify({'success': True, 'data': {'synced': len(results), 'details': results}})

@@ -10,6 +10,7 @@
 - V4AK: 从 SecBox.getV4ak() 提取（访问密钥）
 """
 
+import os
 import hmac
 import hashlib
 import base64
@@ -3403,22 +3404,151 @@ def get_claimable_coupons(token, sid, page_id='4R4AQAPr', city_code='310100',
     return make_request('GET', url, headers, params=params, proxies=proxies)
 
 
+NEW_RECEIVE_PATH = '/bff/market/app/gift/newReceive'
+NEW_RECEIVE_ORIGIN = 'https://api2.mcd.cn'
+NEW_RECEIVE_URL = NEW_RECEIVE_ORIGIN + NEW_RECEIVE_PATH
+GHEAD_URL = os.environ.get('MCD_GHEAD_URL', 'http://103.107.191.173:8090/ghead')
+NEW_RECEIVE_AK = 'V7L8wndqDpesBcUQ6Jaq'
+NEW_RECEIVE_SK = 'YQFV2DEw3MRPD2gh9sPj94dMRH3fyoTvQzGee9p6'
+NEW_RECEIVE_SIGNED_HEADERS = ['ct', 'language', 'sid', 'sv', 'token', 'v', 'x-mcd-gw-v']
+
+
+def _build_ghead_headers(body_obj, token, sid, d, sec_verify='', url=NEW_RECEIVE_URL):
+    """V44.3 web 版：把 body 交给 ghead:8090 生成整组签名头（含 authorization/x-hmac-digest/d）。
+    返回 headers dict；失败返回 None（调用方回退本地 build_web_headers）。
+    """
+    try:
+        payload = {
+            'url': url,
+            'method': 'post',
+            'data': body_obj,
+            'header': {
+                'language': 'zh', 'ct': '10', 'v': '1.5.0.0',
+                'token': token or '', 'sid': sid or '', 'd': d or '', 'sv': 'v4',
+            },
+        }
+        r = requests.post(GHEAD_URL, json=payload, timeout=15)
+        r.raise_for_status()
+        j = r.json() or {}
+        gh = j.get('headers') if isinstance(j, dict) else None
+        if str(j.get('status') or '').lower() != 'success' or not isinstance(gh, dict):
+            log_info(f'[ghead] 返回异常: {str(j)[:180]}')
+            return None
+        headers = dict(gh)
+        # ghead 返回 authorization/x-hmac-digest/d/x-mcd-gw-v/ct/language/sid/sv/token/v
+        headers.update({
+            'Host': 'api2.mcd.cn' if 'api2.mcd.cn' in url else 'api.mcd.cn',
+            'Content-Type': 'application/json;charset=utf-8',
+            'Accept': 'application/json, text/plain, */*',
+            'Accept-Language': 'zh-cn',
+            'Origin': 'https://cdn.mcd.cn',
+            'Referer': 'https://cdn.mcd.cn/cms/pages/newcustomer.html?envH=r1' if 'api2.mcd.cn' in url else WEB_REFERER,
+            'User-Agent': CLIENT_PROFILE.user_agent,
+        })
+        if sec_verify:
+            headers['x-mcd-sec-verify'] = sec_verify
+        return headers
+    except Exception as e:
+        log_info(f'[ghead] 调用失败，回退本地签名: {e}')
+        return None
+
+
+def _build_new_receive_headers(sid, token, body_str, d, claim_api='new_receive', sec_verify=''):
+    """构造 api2 newReceive 请求头：复用已验证可用的 H5 web 签名（与 getable/coupon bind 同一套）。"""
+    headers = build_web_headers(sid=sid, body=body_str, method='POST', d=d,
+                                path=NEW_RECEIVE_PATH, sec_verify=sec_verify)
+    headers['Host'] = 'api2.mcd.cn'
+    headers['Referer'] = 'https://cdn.mcd.cn/cms/pages/newcustomer.html?envH=r1'
+    return headers
+
+
+def _bind_new_receive_impl(token, sid, coupons, page_id='', city_code='',
+                           channel_code='03', claim_api='new_receive', vdata=None,
+                           sec_verify='', d='', proxies=None, device_token='', mcd_token=''):
+    """POST api2 /bff/market/app/gift/newReceive —— 新人券 / 老号新人券。"""
+    old = str(claim_api or '').strip().lower() == 'new_receive_old'
+    normalized = []
+    for c in coupons or []:
+        if isinstance(c, dict):
+            cid = str(c.get('couponId', ''))
+            qty = int(c.get('receiveQuantity', 1))
+        else:
+            cid, qty = str(c), 1
+        if not cid:
+            continue
+        item = {'couponId': cid, 'receiveQuantity': qty}
+        if old:
+            item['newUserFlag'] = 0
+        normalized.append(item)
+    if not normalized:
+        return False, None, '没有可领取的券 ID'
+
+    if vdata is None:
+        try:
+            vdata = get_web_vdata(sid=sid, token=token, d=d, proxies=proxies)
+        except Exception:
+            vdata = None
+
+    did = str(device_token or '').strip()
+    if not did:
+        ds = str(d or '').strip()
+        did = ds[1:] if (ds.startswith('B') and len(ds) >= 20) else (ds or str(token or ''))
+    mtok = str(mcd_token or token or '')
+    body_data = {
+        'channelCode': str(channel_code or '03'),
+        'coupons': normalized,
+        'pageId': str(page_id),
+        'deviceToken': did,
+        'mcdToken': mtok,
+        'moduleType': -1 if old else 0,
+    }
+    if old:
+        body_data['cityCode'] = str(city_code)
+    if vdata:
+        body_data['vdata'] = vdata
+    body_str = json.dumps(body_data, ensure_ascii=True, separators=(',', ':'))
+
+    # V44.3：newReceive 优先走 ghead:8090 生成签名头（整组 authorization/digest）；失败回退本地 web 签名
+    headers = _build_ghead_headers(body_data, token=token, sid=sid, d=d,
+                                   sec_verify=sec_verify, url=NEW_RECEIVE_URL)
+    if headers is None:
+        headers = _build_new_receive_headers(
+            sid=sid, token=token, body_str=body_str, d=d, claim_api=claim_api, sec_verify=sec_verify)
+    if headers is None:
+        return False, None, 'newReceive 签名失败'
+    ok, data, msg = make_request('POST', NEW_RECEIVE_URL, headers, data=body_str,
+                                 proxies=proxies, keep_data=True)
+    if ok and isinstance(data, dict) and 'flag' in data:
+        try:
+            flag = int(data.get('flag'))
+        except Exception:
+            flag = None
+        if flag == 0:
+            # newReceive 成功只回 {flag:0}，补一份逐券结构供上层统一解析
+            out = dict(data)
+            if not out.get('coupons'):
+                out['coupons'] = [
+                    {'couponId': it['couponId'], 'result': '1', 'msg': '',
+                     'campaignName': '', 'couponCodes': [1]}
+                    for it in normalized
+                ]
+            return True, out, msg
+        return False, data, f'newReceive 未领取成功（flag={data.get("flag")}）'
+    return ok, data, msg
+
+
 def bind_coupons(token, sid, coupons, page_id='4R4AQAPr', city_code='310100',
                  channel_code='03', current_channel='03', vdata=None, sec_verify='',
-                 d='', proxies=None):
-    """POST /bff/member/coupon/bind —— 领取活动页券（H5 web 签名，无场景头）
+                 d='', proxies=None, claim_api='', device_token='', mcd_token=''):
+    """POST 领券：默认 /bff/member/coupon/bind；claim_api=new_receive/new_receive_old 走 api2 newReceive。"""
+    api_kind = str(claim_api or '').strip().lower()
+    if api_kind in ('new_receive', 'new_receive_old'):
+        return _bind_new_receive_impl(
+            token=token, sid=sid, coupons=coupons, page_id=page_id, city_code=city_code,
+            channel_code=channel_code, claim_api=api_kind, vdata=vdata,
+            sec_verify=sec_verify, d=d, proxies=proxies,
+            device_token=device_token, mcd_token=mcd_token)
 
-    2026-12-21 抓包 flows_261221-1005 #146/#175：
-      body: {"channelCode":"03","coupons":[{"couponId":"...","bizId":"",
-             "receiveQuantity":1,"newUserFlag":0}],"pageId":"4R4AQAPr",
-             "cityCode":"310100","currentChannel":"03","vdata":{...}}
-      coupons 传 couponId 字符串列表（如 ['0D94B792...']）或完整 dict 列表。
-      vdata: H5 的 SMVdataSDK 生成的 web 指纹 {type:'web', ep, version:'1.0.0', data}；
-             不传（None）时会尝试调用 get_web_vdata() 生成；若仍为 None 则原样不带该字段。
-      首次调用常返回 420 + data.securityContext{punishId,verifySdk}（keep_data=True 已保留），
-      过滑块后把 base64("punishId;verifySdk;毫秒ts;rid") 作为 sec_verify 重发（同 IP/同代理）。
-    返回 (success, data, message)；失败时 data 可能是 securityContext。
-    """
     normalized = []
     for c in coupons or []:
         if isinstance(c, dict):

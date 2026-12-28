@@ -257,3 +257,67 @@ def _parse_gen_multi(j):
         out.append({'d': d, 'device_id': did or d[1:], 'code': it.get('code'),
                     'request_id': str(it.get('requestId') or '')})
     return out
+# ---------------------------------------------------------------------------
+# 2026-12-28：领券 vdata / D 前置链（V44.3 文档）
+#   ishumei:6677 -> deviceId + ep + data（一次拿齐 D 和 vdata）
+#   d:5185       -> detail.deviceId（只给 D）
+#   gen:8088     -> d/deviceId（d_farm.fetch_d，旧主链）
+# 三者都必须带本次业务出口代理；换出口必须重取。
+# ---------------------------------------------------------------------------
+ISHUMEI_URL = os.getenv("MCD_ISHUMEI_URL", "http://103.107.191.173:6677/ishumei")
+D5185_URL = os.getenv("MCD_D5185_URL", "http://43.143.80.174:5185/d")
+
+
+def _bare_proxy(p):
+    p = str(p or "").strip()
+    if p.startswith("http://"):
+        p = p[7:]
+    elif p.startswith("https://"):
+        p = p[8:]
+    return p.strip().strip("/")
+
+
+def _get_chain_json(base_url, proxy_ip_port, timeout=25, retries=1):
+    target = _bare_proxy(proxy_ip_port)
+    if not target:
+        raise ValueError("proxy 为空")
+    sep = "&" if "?" in base_url else "?"
+    url = f"{base_url}{sep}proxy={target}"
+    last = ""
+    for i in range(max(1, int(retries or 1))):
+        try:
+            r = requests.get(url, timeout=timeout)
+            r.raise_for_status()
+            return r.json() or {}
+        except Exception as e:
+            last = f"{type(e).__name__}: {str(e)[:120]}"
+            if i + 1 < max(1, int(retries or 1)):
+                time.sleep(0.8)
+    raise RuntimeError(f"请求失败 {base_url}: {last}")
+
+
+def fetch_ishumei_via_proxy(proxy_ip_port, timeout=28, retries=1):
+    """ishumei:6677 通过指定代理取 deviceId + ep + data（D 与 web vdata 同源）。
+    返回 {'d','device_id','ep','data','source':'ishumei'}。
+    """
+    j = _get_chain_json(ISHUMEI_URL, proxy_ip_port, timeout=timeout, retries=retries)
+    did = str(j.get("deviceId") or "").strip()
+    ep = str(j.get("ep") or "").strip()
+    data = str(j.get("data") or "").strip()
+    if not did or not ep or not data:
+        raise RuntimeError(f"ishumei 返回缺少字段: keys={list(j.keys())}")
+    d = did if (did.startswith("B") and len(did) >= 89) else "B" + did
+    return {"d": d, "device_id": did, "ep": ep, "data": data, "source": "ishumei"}
+
+
+def fetch_d_5185_via_proxy(proxy_ip_port, timeout=22, retries=1):
+    """d:5185 通过指定代理取 D：返回 detail.deviceId。"""
+    j = _get_chain_json(D5185_URL, proxy_ip_port, timeout=timeout, retries=retries)
+    detail = j.get("detail") if isinstance(j, dict) else None
+    did = ""
+    if isinstance(detail, dict):
+        did = str(detail.get("deviceId") or "").strip()
+    if not did:
+        raise RuntimeError(f"d:5185 未返回 deviceId: {str(j)[:160]}")
+    d = did if (did.startswith("B") and len(did) >= 89) else "B" + did
+    return {"d": d, "device_id": did, "source": "d5185"}
