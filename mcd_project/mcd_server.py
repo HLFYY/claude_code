@@ -2293,6 +2293,19 @@ def proxy_health_check():
 
 # ========== 站大爷(zdtps)代理白名单管理 ==========
 
+@app.route('/api/proxy/resolve', methods=['POST'])
+def proxy_resolve():
+    """解析一条代理（通常是注册固定代理）的真实出口 IP 与归属省市。"""
+    data = request.json or {}
+    fixed = _request_fixed_proxy({'fixed_proxy': data.get('proxy') or data.get('fixed_proxy') or ''})
+    if not fixed:
+        return jsonify({'success': False, 'message': '缺少 proxy'}), 400
+    exit_ip, prov, city = _fixed_proxy_geo(
+        fixed, str(data.get('province') or ''), str(data.get('city') or ''))
+    return jsonify({'success': True, 'data': {
+        'exit_ip': exit_ip, 'province': prov, 'city': city}})
+
+
 @app.route('/api/proxy/egress_ip', methods=['GET'])
 def proxy_egress_ip():
     """查本机(运行本服务的机器)公网出口 IP(直连探测,多出口全列)。用于确认要加哪些 IP 进白名单。"""
