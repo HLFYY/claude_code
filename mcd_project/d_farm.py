@@ -320,4 +320,36 @@ def fetch_d_5185_via_proxy(proxy_ip_port, timeout=22, retries=1):
     if not did:
         raise RuntimeError(f"d:5185 未返回 deviceId: {str(j)[:160]}")
     d = did if (did.startswith("B") and len(did) >= 89) else "B" + did
+
     return {"d": d, "device_id": did, "source": "d5185"}
+
+def fetch_d_any(proxy_url, retries=1, timeout=None):
+    """注册/发码造 D 兜底链：gen:8088（旧主链）→ ishumei:6677 → d:5185。
+
+    只要 d；ishumei 返回的 ep/data 这里不用。必须带完整代理（含账密），
+    否则 d:5185/ishumei 会拿不到可用出口而 5xx。
+    """
+    proxy_url = str(proxy_url or "").strip()
+    errs = []
+    try:
+        out = fetch_d(proxy_url, retries=retries, timeout=timeout or FARM_TIMEOUT)
+        out["source"] = "gen"
+        return out
+    except Exception as e:
+        errs.append("gen8088:%s" % str(e)[:180])
+    if not proxy_url:
+        raise RuntimeError("造 D 失败：" + " | ".join(errs))
+    px = _bare_proxy(proxy_url)
+    try:
+        out = fetch_ishumei_via_proxy(px, timeout=min(timeout or 10, 10), retries=1)
+        out["source"] = "ishumei"
+        return out
+    except Exception as e:
+        errs.append("ishumei6677:%s" % str(e)[:180])
+    try:
+        out = fetch_d_5185_via_proxy(px, timeout=min(timeout or 15, 15), retries=1)
+        out["source"] = "d5185"
+        return out
+    except Exception as e:
+        errs.append("d5185:%s" % str(e)[:180])
+    raise RuntimeError("造 D 全部通道失败：" + " | ".join(errs))

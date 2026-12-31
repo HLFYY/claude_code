@@ -605,7 +605,7 @@ def login_send_code():
         # 农场失败：换代理重试 3 次；3 次都挂才把错误抛给上层。
         try:
             from mcd_api import set_active_d, generate_token
-            from d_farm import fetch_d as _fetch_d
+            from d_farm import fetch_d_any as _fetch_d
             _lm, _ = _get_login_manager_with_fixed(phone, city, province, merchant_id, proxy_source, data=data)
             # 「D与账号一致」：取代理时时长参数自动提升至 10 分钟（不改用户保存的配置）
             if bool(data.get('d_account_same')):
@@ -874,7 +874,7 @@ def _wx_prepare_reuse(phone, openid, city, province, merchant_id, proxy_source,
         _d_created_at = 0.0
         if _need_new_d:
             # 新出口 + 新 D；出口造不出来/城市不符/已被占用就再换，最多 3 条。
-            from d_farm import fetch_d as _fetch_d
+            from d_farm import fetch_d_any as _fetch_d
             _ok_d = False
             _last = ''
             for _k in range(1, 4):
@@ -1029,7 +1029,7 @@ def login_wx_prepare():
         elif with_d:
             # 2026-12-14 新方案：每号现造 d，用发码同一条代理去农场 /gen
             # （后台 D 池不再领用；不等待老化——实测造完立刻发码即可）。
-            from d_farm import fetch_d as _fetch_d
+            from d_farm import fetch_d_any as _fetch_d
             # 707053 重试：worker 带 retry/avoid_proxy 回来时，换出口代理（d 也一起换）
             _retry_n = int(data.get('retry') or 0)
             _avoid = str(data.get('avoid_proxy') or '').strip()
