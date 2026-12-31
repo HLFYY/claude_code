@@ -772,10 +772,33 @@ def login_verify():
         app.logger.error(f"[login_verify] ❌ 参数错误: {error_msg}, 收到的数据: {data}")
         return jsonify({'success': False, 'message': error_msg}), 400
 
-    login_manager, _ = _get_login_manager_with_fixed(phone, city, province, merchant_id, proxy_source, data=data)
+    login_manager, _fixed_login = _get_login_manager_with_fixed(phone, city, province, merchant_id, proxy_source, data=data)
     login_manager.load_credentials()
     login_manager.apply_location(province, city)  # 定生效省/市 + 未绑定则绑定
-    login_manager.ensure_device()  # 确保有设备指纹 d(没有则从设备池补领),否则登录会被判设备异常
+    if bool(data.get('reuse_wx_state')):
+        # 801003 绑定失败后不绑定登录：优先沿用 wx_prepare 暂存的同一套 token/d/代理，
+        # 避免 ensure_device 从旧设备池另领一只 d 导致环境不一致。
+        st_key = CREDENTIALS_KEY_TMPL.format(merchant_id=merchant_id) + ':wxbind:' + phone
+        try:
+            st = _cap_redis.hgetall(st_key) or {}
+        except Exception:
+            st = {}
+        if st.get('token') and st.get('d'):
+            login_manager.token = st.get('token')
+            login_manager.d = st.get('d')
+            if not _fixed_login and st.get('proxy_url'):
+                login_manager.proxy_url = st.get('proxy_url')
+            try:
+                from mcd_api import set_active_d
+                set_active_d(login_manager.d)
+            except Exception:
+                pass
+            app.logger.info(f'[login_verify] {phone} 复用 wx_prepare 暂存状态 token/d/proxy 做不绑定登录')
+        else:
+            app.logger.warning(f'[login_verify] {phone} 未找到 wx_prepare 暂存状态，回退 ensure_device')
+            login_manager.ensure_device()
+    else:
+        login_manager.ensure_device()  # 确保有设备指纹 d(没有则从设备池补领),否则登录会被判设备异常
     # 调用登录
     success, message = login_manager.do_login(verify_code)
 
