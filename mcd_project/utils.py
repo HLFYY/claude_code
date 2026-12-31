@@ -79,7 +79,7 @@ def remember_proxy_exit(ip_port: str, exit_ip: str) -> None:
     """记一条 ip:port -> 真实出口 IP（星宇 json 提取时顺带拿到的 real_ip）。"""
     ip_port = (ip_port or '').strip()
     exit_ip = (exit_ip or '').strip()
-    if not ip_port or not exit_ip or exit_ip == ip_port.split(':')[0]:
+    if not ip_port or not exit_ip:
         return
     if len(_PROXY_EXIT_CACHE) > 2000:      # 简单防膨胀
         _PROXY_EXIT_CACHE.clear()
@@ -427,7 +427,7 @@ def ensure_proxy_exit(proxy: str, timeout: int = 4) -> str:
     else:
         proxy_url = f'http://{ip_port}'
     exit_ip = probe_exit_ip(proxy_url, timeout=timeout)
-    if exit_ip and exit_ip != ip_port.split(':')[0]:
+    if exit_ip:                            # 长效独享 IP 出口==网关也有效
         remember_proxy_exit(ip_port, exit_ip)
         _PROXY_EXIT_FAIL.pop(ip_port, None)
         log_info(f'🌐 出口探测补齐 {ip_port} -> {exit_ip}')
