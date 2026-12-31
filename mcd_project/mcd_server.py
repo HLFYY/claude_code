@@ -593,8 +593,16 @@ def login_send_code():
             except Exception:
                 pass
             _lm._persist_device(_lm.d, '')
+            if fixed_url:
+                # 指定/池 D 配固定代理时，发码也必须钉同一条出口，否则 D 与出口 IP 不一致会 707053
+                pinned_proxy = fixed_url
+                _lm.proxy_url = fixed_url
+                try:
+                    _lm._update_credential({'proxy_url': fixed_url, 'exit_ip': fixed_exit or ''})
+                except Exception:
+                    pass
             app.logger.info(f"[send_code] {phone} 指定D值 d={custom_d[:16]}… len={len(custom_d)} "
-                            f"province={eff_province} city={eff_city}（不领池、不现场造、不 pin 代理）")
+                            f"province={eff_province} city={eff_city} pinned={pinned_proxy or '-'}")
         except Exception as e:
             app.logger.error(f"[send_code] {phone} 指定D值失败: {e}")
             return jsonify({'success': False, 'message': f'指定D值失败: {e}'}), 502
