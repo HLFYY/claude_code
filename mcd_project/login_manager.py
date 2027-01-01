@@ -555,7 +555,7 @@ class LoginManager:
             return
         # 真实出口：优先读缓存；长效独享 IP 首次使用时缓存为空，兜一次探测补上
         # exit_city：出口 IP 的归属地（后台线程解析，未就绪为空，客户端日志能带上就带）
-        from utils import ensure_proxy_exit, get_proxy_exit_city
+        from utils import ensure_proxy_exit, get_proxy_exit, get_proxy_exit_city
         _exit = get_proxy_exit(ip_port) or ensure_proxy_exit(proxy_dict, timeout=3)
         self.last_proxy_meta = {'proxy': ip_port, 'city': city or '',
                                 'exit': _exit,
